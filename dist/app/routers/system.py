@@ -10,6 +10,7 @@ from ..runtime import runtime
 
 from ..logic import downloader, language_packs
 from ..logic.update_notice import pending_notice
+from ..logic.updater import updater as app_updater
 from ..logic.downloader import (
     get_bundle, get_default_installed_bundle_id, get_catalog_summary, delete_bundle_files,
     download_model_bundle, get_available_models, classify_network_error,
@@ -114,6 +115,68 @@ def get_update_notice():
     # Sync: the GitHub request runs in the threadpool. Inside FalcoType (Book mode)
     # only FalcoType announces updates, so the managed Reader never checks.
     return {"notice": None if runtime.submodule else pending_notice()}
+
+
+@router.get("/api/system/update/status")
+def get_update_status():
+    return app_updater.snapshot()
+
+
+@router.post("/api/system/update/check")
+def check_app_update():
+    if runtime.submodule:
+        raise HTTPException(status_code=403, detail="Updates are managed by FalcoType when running in submodule mode.")
+    try:
+        return app_updater.check_now(timeout=10.0)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/system/update/start")
+def start_app_update():
+    if runtime.submodule:
+        raise HTTPException(status_code=403, detail="Updates are managed by FalcoType when running in submodule mode.")
+    try:
+        return app_updater.start_update()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/system/update/deps")
+def start_deps_update():
+    if runtime.submodule:
+        raise HTTPException(status_code=403, detail="Updates are managed by FalcoType when running in submodule mode.")
+    try:
+        return app_updater.start_deps_update()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/system/update/restart")
+def restart_for_update():
+    if runtime.submodule:
+        raise HTTPException(status_code=403, detail="Updates are managed by FalcoType when running in submodule mode.")
+    try:
+        return app_updater.schedule_restart()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not launch update helper: {exc}") from exc
+
+
+@router.post("/api/system/update/dismiss-result")
+def dismiss_update_result():
+    if runtime.submodule:
+        raise HTTPException(status_code=403, detail="Updates are managed by FalcoType when running in submodule mode.")
+    return app_updater.dismiss_last_result()
 
 
 # --- System Status Endpoints ---

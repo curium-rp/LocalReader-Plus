@@ -14,13 +14,14 @@ from .config import (
     rules_file,
     ignore_file,
     library_dir,
+    metadata_dir,
 )
 from .utils import safe_save_json, safe_init_json
 import app.state as state_module
 
 from .models import AppSettings
 
-from .routers import settings, library, tts, system, export, theme, render, view, redirect, language_packs
+from .routers import settings, library, tts, system, export, theme, render, view, redirect, language_packs, fonts
 from . import files_api
 from .falco_api import falcotype
 
@@ -89,6 +90,12 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[LIBRARY] Sidecar migration bypassed: {e}")
 
+    try:
+        from .logic.progress_db import migrate_all_json_progress
+        migrate_all_json_progress(library_dir, metadata_dir)
+    except Exception as e:
+        print(f"[LIBRARY] Progress SQLite migration bypassed: {e}")
+
     from .routers.system import load_engine_logic
     from .state import system_status
 
@@ -140,6 +147,7 @@ app.include_router(system.router)
 app.include_router(export.router)
 app.include_router(theme.router)
 app.include_router(render.router)
+app.include_router(fonts.router)
 app.include_router(view.router)
 app.include_router(state_module.blends.router())
 app.include_router(language_packs.router)

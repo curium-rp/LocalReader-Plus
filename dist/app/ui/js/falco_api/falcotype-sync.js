@@ -43,7 +43,8 @@ function displayPracticeChunk(chunk = null) {
     chunkPaintToken = root?.firstChild; chunkPaintKey = key;
     for (const element of document.querySelectorAll("#textContent [data-falco-unit]")) {
         const index = Number(element.getAttribute("data-falco-unit"));
-        element.classList.toggle("falcotype-chunk-unit", !!valid && index >= chunk.start && index < chunk.end);
+        const slotPage = Number(element.dataset.pageIndex ?? state.viewPageIndex);
+        element.classList.toggle("falcotype-chunk-unit", !!valid && slotPage === page.pageIndex && index >= chunk.start && index < chunk.end);
     }
 }
 
@@ -132,7 +133,7 @@ export async function selectSyncPosition(pageIndex, sentenceIndex, preparedSente
         const page = getReaderPageContent();
         doc.currentPage = pageIndex;
         doc.lastSentenceIndex = sentenceIndex;
-        doc.lastSentenceId = page?.elements[sentenceIndex]?.id || null;
+        doc.lastSentenceId = page?.units?.[sentenceIndex]?.sentenceId ?? page?.elements[sentenceIndex]?.id ?? null;
         trackSyncSelection(page?.revision);
         selectedGeneration = syncState.generation;
         syncState.transitioning = true;

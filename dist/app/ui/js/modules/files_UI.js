@@ -2,7 +2,16 @@ import { fetchJSON } from "./api.js";
 import { showToast, renderIcons } from "./ui.js";
 import { selectDocument, beginBookOpen, loadLibrary, peekShelfStatus } from "./library.js";
 
-// State
+// ==================== LOGIC, STATE & API ====================
+
+// --- Constants ---
+const FOLDER_REFRESH_COOLDOWN_MS = 60_000;
+const COL_STORAGE_KEY = "lr-fe-col-widths-v3";
+const HANDLE_W = 5;
+const COL_MIN = { name: 80, library: 60, type: 48, size: 48, status: 56 };
+const COL_DEFAULT = { name: 280, library: 140, type: 88, size: 80, status: 88 };
+
+// --- Module State ---
 let allTreesData = null; // { active_id, paths, trees, total_books, flat_list }
 let currentPath = "";
 let historyStack = [];
@@ -10,16 +19,18 @@ let historyIndex = -1;
 let currentViewMode = "details"; // 'details' (list) by default!
 let activeFilterQuery = "";
 let contentView = "directory"; // The latest search or folder action chooses the visible view.
-let libraryCache = new Map(); // path -> book object
+let libraryCache = new Map(); // normalized path key -> book object
 let expandedFolders = new Set();
 let expandedRoots = new Set();
 let envWorkingPaths = [];
 let envSelectedIndex = -1;
+let envSaving = false;
+let envDiskMutated = false;
 let sortKey = "name";
 let sortDir = "asc";
-const FOLDER_REFRESH_COOLDOWN_MS = 60_000;
 const folderRefreshTimes = new Map(); // Successful refreshes in this running session only.
 const treeRefreshTimes = new Map();
+const pendingShelfPaths = new Set(); // In-flight add/open requests keyed by normalized path.
 let folderRefreshTimer = null;
 let folderRefreshTask = null;
 let treeRefreshTask = null;
@@ -27,12 +38,107 @@ let pendingFolderRefresh = null;
 let folderRefreshError = null;
 let explorerOpenRevision = 0;
 let treeLoadRevision = 0;
+let colWidths = loadColWidths();
 
-const COL_STORAGE_KEY = "lr-fe-col-widths-v3";
-const HANDLE_W = 5;
-const COL_MIN = { name: 80, library: 60, type: 48, size: 48, status: 56 };
-const COL_DEFAULT = { name: 280, library: 140, type: 88, size: 80, status: 88 };
+// --- Path & Formatting Helpers ---
+function normalizePathKey(rawPath) {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!trimmed) return "";
+  const isWindowsPath = /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.includes("\\");
+  if (isWindowsPath) {
+    let norm = trimmed.replace(/\//g, "\\").replace(/\\+$/, "");
+    if (/^[a-zA-Z]:$/.test(norm)) norm += "\\";
+    return norm.toLowerCase();
+  }
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "");
+}
 
+function extractPathName(rawPath) {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!trimmed) return "Folder";
+  if (/^[a-zA-Z]:[\\/]?$/.test(trimmed)) return trimmed;
+  if (trimmed === "/") return "/";
+  const parts = trimmed.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] || trimmed;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "").replace(/[&<>'"]/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "'": "&#39;",
+    '"': "&quot;",
+  }[ch] || ch));
+}
+
+function itemType(item, isFolder) {
+  if (isFolder) return "File folder";
+  return "EPUB";
+}
+
+function getCachedBook(epubPath) {
+  const key = normalizePathKey(epubPath);
+  if (key && libraryCache.has(key)) return libraryCache.get(key);
+  return null;
+}
+
+function shelfStatusLabel(item) {
+  const book = getCachedBook(item.path);
+  if (!book) return "Add";
+  const s = peekShelfStatus(book);
+  if (s === "hold" || s === "on hold") return "on hold";
+  if (s === "finished") return "finished";
+  return "reading";
+}
+
+function statusLabelClass(label) {
+  if (label === "Add") return "text-blue-400 hover:text-blue-300";
+  return "text-emerald-400 hover:text-emerald-300";
+}
+
+function itemStatus(item, isFolder) {
+  if (isFolder) return "";
+  return shelfStatusLabel(item);
+}
+
+function sortExplorerItems(items, asFolders) {
+  const mul = sortDir === "desc" ? -1 : 1;
+  return [...items].sort((a, b) => {
+    let av;
+    let bv;
+    if (sortKey === "size") {
+      av = a.size_bytes || 0;
+      bv = b.size_bytes || 0;
+      if (av !== bv) return (av - bv) * mul;
+    } else if (sortKey === "library") {
+      av = (a.root_name || "").toLowerCase();
+      bv = (b.root_name || "").toLowerCase();
+    } else if (sortKey === "type") {
+      av = itemType(a, asFolders).toLowerCase();
+      bv = itemType(b, asFolders).toLowerCase();
+    } else if (sortKey === "status") {
+      av = itemStatus(a, asFolders).toLowerCase();
+      bv = itemStatus(b, asFolders).toLowerCase();
+    } else {
+      av = (a.name || a.title || "").toLowerCase();
+      bv = (b.name || b.title || "").toLowerCase();
+    }
+    if (typeof av === "string") {
+      const cmp = av.localeCompare(bv, undefined, { numeric: true, sensitivity: "base" });
+      if (cmp !== 0) return cmp * mul;
+    }
+    return (a.name || "").localeCompare(b.name || "", undefined, { numeric: true, sensitivity: "base" });
+  });
+}
+
+function sortIndicator(key) {
+  if (sortKey !== key) return "";
+  return sortDir === "asc" ? " ▲" : " ▼";
+}
+
+// --- Column Width Persistence Logic ---
 function loadColWidths() {
   try {
     const parsed = JSON.parse(localStorage.getItem(COL_STORAGE_KEY) || "null");
@@ -88,6 +194,863 @@ function detailsRowMinWidth() {
   return colWidths.name + colWidths.library + colWidths.type + colWidths.size + colWidths.status + HANDLE_W * 4;
 }
 
+// --- Tree Stamping & Single-Pass Lookup ---
+function stampTreeNodes(node, pathId, rootName) {
+  if (!node || typeof node !== "object") return;
+  const pid = String(pathId ?? "");
+  const rname = rootName || node.root_name || "";
+  node.path_id = pid;
+  node.root_name = rname;
+  if (node.is_dir !== false) {
+    node.is_dir = true;
+    if (!node.type) node.type = "File folder";
+  }
+  for (const sub of node.subfolders || []) {
+    stampTreeNodes(sub, pid, rname);
+  }
+  for (const book of node.files || []) {
+    if (!book || typeof book !== "object") continue;
+    book.path_id = pid;
+    book.root_name = rname;
+    book.is_dir = false;
+    if (!book.type) book.type = "EPUB";
+  }
+}
+
+function stampRootTree(root) {
+  if (!root || typeof root !== "object") return;
+  const pid = String(root.id ?? "");
+  const rname = root.name || root.root_name || extractPathName(root.path);
+  if (root.tree) stampTreeNodes(root.tree, pid, rname);
+  if (Array.isArray(root.flat_list)) {
+    root.flat_list = root.flat_list.map((book) => ({
+      ...book,
+      path_id: pid,
+      root_name: rname,
+      is_dir: false,
+      type: book.type || "EPUB",
+    }));
+  }
+}
+
+function findNodePathInTree(node, targetKey, ancestors = []) {
+  if (!node) return null;
+  const trail = [...ancestors, node];
+  if (normalizePathKey(node.path) === targetKey) {
+    return { node, ancestors: trail };
+  }
+  for (const sub of node.subfolders || []) {
+    const found = findNodePathInTree(sub, targetKey, trail);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Single-pass search across all loaded trees returning { root, node, ancestors }.
+ */
+function findNodeWithAncestors(targetPath) {
+  if (!allTreesData || !Array.isArray(allTreesData.trees) || !targetPath) return null;
+  const targetKey = normalizePathKey(targetPath);
+  if (!targetKey) return null;
+  for (const root of allTreesData.trees) {
+    if (root.tree) {
+      const found = findNodePathInTree(root.tree, targetKey);
+      if (found) {
+        return { root, node: found.node, ancestors: found.ancestors };
+      }
+    } else if (normalizePathKey(root.path) === targetKey) {
+      const fallbackNode = {
+        name: root.name,
+        path: root.path,
+        is_dir: true,
+        subfolders: [],
+        files: [],
+        book_count: root.total_books || 0,
+      };
+      return { root, node: fallbackNode, ancestors: [fallbackNode] };
+    }
+  }
+  return null;
+}
+
+/**
+ * Searches across all loaded trees to find the node and its owning root.
+ */
+function findNodeAcrossTrees(targetPath) {
+  const found = findNodeWithAncestors(targetPath);
+  return found ? { node: found.node, root: found.root } : null;
+}
+
+// --- Library Cache Sync ---
+/**
+ * Sync the local cache of library books to know which EPUBs are already in the shelf.
+ */
+async function syncLibraryCache() {
+  try {
+    const items = await fetchJSON(`/api/library?t=${Date.now()}`);
+    libraryCache.clear();
+    if (Array.isArray(items)) {
+      items.forEach((item) => {
+        const srcKey = normalizePathKey(item.source_path);
+        if (srcKey) libraryCache.set(srcKey, item);
+        const pathKey = normalizePathKey(item.path);
+        if (pathKey) libraryCache.set(pathKey, item);
+      });
+    }
+  } catch (e) {
+    console.warn("[files_UI] Failed to sync library cache:", e);
+  }
+}
+
+// --- Refresh & Sync Coordinator ---
+function folderRefreshKey(request) {
+  return JSON.stringify([request.cacheSession, request.id, request.rootPath, request.path]);
+}
+
+function treeRefreshKey(request) {
+  return JSON.stringify([request.cacheSession, request.id, request.rootPath]);
+}
+
+function pruneRemovedPathState(validIdSet) {
+  for (const id of [...expandedRoots]) {
+    if (!validIdSet.has(String(id))) expandedRoots.delete(id);
+  }
+  for (const key of [...folderRefreshTimes.keys()]) {
+    try {
+      const parsed = JSON.parse(key);
+      if (!validIdSet.has(String(parsed[1]))) folderRefreshTimes.delete(key);
+    } catch {
+      folderRefreshTimes.delete(key);
+    }
+  }
+  for (const key of [...treeRefreshTimes.keys()]) {
+    try {
+      const parsed = JSON.parse(key);
+      if (!validIdSet.has(String(parsed[1]))) treeRefreshTimes.delete(key);
+    } catch {
+      treeRefreshTimes.delete(key);
+    }
+  }
+}
+
+function rebuildTreeTotals() {
+  if (!allTreesData) return;
+  allTreesData.total_books = 0;
+  allTreesData.flat_list = [];
+  for (const root of allTreesData.trees || []) {
+    allTreesData.total_books += Number(root.total_books) || 0;
+    for (const book of root.flat_list || []) {
+      allTreesData.flat_list.push({ ...book, path_id: String(root.id), root_name: root.name });
+    }
+  }
+}
+
+function cancelScheduledFolderRefresh() {
+  clearTimeout(folderRefreshTimer);
+  folderRefreshTimer = null;
+  pendingFolderRefresh = null;
+}
+
+function scheduleFolderRefresh() {
+  cancelScheduledFolderRefresh();
+  if (!isFilesUIOpen() || (contentView === "search" && activeFilterQuery)) return;
+  folderRefreshTimer = setTimeout(() => {
+    folderRefreshTimer = null;
+    requestFolderRefresh();
+  }, 250);
+}
+
+function requestFolderRefresh(force = false) {
+  clearTimeout(folderRefreshTimer);
+  folderRefreshTimer = null;
+  if (!isFilesUIOpen()) return;
+  const info = findNodeAcrossTrees(currentPath);
+  if (!info || !info.root?.id) return;
+  const request = {
+    id: String(info.root.id),
+    rootPath: info.root.path,
+    path: currentPath,
+    cacheSession: info.root.cache_session,
+    force,
+  };
+  const lastRefresh = Math.max(
+    folderRefreshTimes.get(folderRefreshKey(request)) ?? -Infinity,
+    treeRefreshTimes.get(treeRefreshKey(request)) ?? -Infinity
+  );
+  if (!force && performance.now() - lastRefresh < FOLDER_REFRESH_COOLDOWN_MS) return;
+  if (treeRefreshTask) {
+    pendingFolderRefresh = request;
+    updateFolderRefreshUI();
+    return;
+  }
+  if (folderRefreshTask) {
+    if (
+      folderRefreshTask.id !== request.id ||
+      folderRefreshTask.path !== request.path ||
+      folderRefreshTask.rootPath !== request.rootPath ||
+      folderRefreshTask.cacheSession !== request.cacheSession
+    ) {
+      pendingFolderRefresh = request;
+      updateFolderRefreshUI();
+    }
+    return;
+  }
+  request.promise = runFolderRefresh(request);
+}
+
+function applyTreeRefresh(res, request) {
+  if (!res?.data?.tree) throw new Error("Refresh returned no tree");
+  const root = allTreesData?.trees?.find(
+    (item) => String(item.id) === request.id && normalizePathKey(item.path) === normalizePathKey(request.rootPath)
+  );
+  const sameSession = root?.cache_session === res.data.cache_session;
+  if (
+    !root ||
+    !(sameSession
+      ? Number(res.data.revision || 0) >= Number(root.revision || 0)
+      : root.cache_session === request.cacheSession)
+  ) {
+    return null;
+  }
+  Object.assign(root, {
+    tree: res.data.tree,
+    flat_list: res.data.flat_list || [],
+    total_books: res.data.total_books || 0,
+    revision: res.data.revision,
+    cache_session: res.data.cache_session,
+  });
+  stampRootTree(root);
+  allTreesData.last_scanned_at = Math.max(Number(allTreesData.last_scanned_at || 0), Number(res.last_scanned_at || 0));
+  rebuildTreeTotals();
+  if (!findNodeAcrossTrees(currentPath)) {
+    currentPath = root.path;
+    historyStack = [currentPath];
+    historyIndex = 0;
+  }
+  return root;
+}
+
+function resumePendingFolderRefresh() {
+  const next = pendingFolderRefresh;
+  pendingFolderRefresh = null;
+  updateFolderRefreshUI();
+  if (
+    next &&
+    isFilesUIOpen() &&
+    normalizePathKey(currentPath) === normalizePathKey(next.path) &&
+    (next.force || contentView !== "search" || !activeFilterQuery)
+  ) {
+    requestFolderRefresh(next.force);
+  }
+}
+
+async function runFolderRefresh(request) {
+  folderRefreshTask = request;
+  folderRefreshError = null;
+  updateFolderRefreshUI();
+  try {
+    const res = await fetchJSON("/api/explorer/refresh-folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: request.id, path: request.path }),
+    });
+    const root = applyTreeRefresh(res, request);
+    if (root) {
+      folderRefreshTimes.set(folderRefreshKey({ ...request, cacheSession: root.cache_session }), performance.now());
+      // Keep the view chosen while this request was running, including search.
+      if (isFilesUIOpen()) renderAll();
+      if (request.force && isFilesUIOpen()) showToast("Folder refreshed", "success", 1200);
+    }
+  } catch (err) {
+    folderRefreshError = { path: request.path, message: err.message };
+    console.warn("[files_UI] Folder refresh failed:", err);
+    if (request.force && isFilesUIOpen()) showToast("Folder refresh failed: " + err.message, "error");
+  } finally {
+    folderRefreshTask = null;
+    resumePendingFolderRefresh();
+  }
+}
+
+/**
+ * Loads all registered trees from the backend.
+ */
+export async function reloadTree(notify = false) {
+  const revision = ++treeLoadRevision;
+  const startingSessions = new Map(
+    (allTreesData?.trees || []).map((root) => [
+      JSON.stringify([String(root.id), normalizePathKey(root.path)]),
+      root.cache_session,
+    ])
+  );
+  try {
+    const res = await fetchJSON(`/api/explorer/trees?t=${Date.now()}`);
+    if (revision !== treeLoadRevision) return;
+    if (res && res.data) {
+      // A delayed cache read must not replace a folder refresh that already finished.
+      for (let index = 0; index < (res.data.trees || []).length; index++) {
+        const root = res.data.trees[index];
+        stampRootTree(root);
+        const newer = allTreesData?.trees?.find(
+          (item) => String(item.id) === String(root.id) && normalizePathKey(item.path) === normalizePathKey(root.path)
+        );
+        if (
+          newer &&
+          (newer.cache_session === root.cache_session
+            ? Number(newer.revision || 0) > Number(root.revision || 0)
+            : newer.cache_session !== startingSessions.get(JSON.stringify([String(root.id), normalizePathKey(root.path)])))
+        ) {
+          res.data.trees[index] = newer;
+        }
+      }
+      res.data.last_scanned_at = Math.max(
+        Number(res.data.last_scanned_at || 0),
+        Number(allTreesData?.last_scanned_at || 0)
+      );
+      allTreesData = res.data;
+      rebuildTreeTotals();
+
+      // Initialize expanded state for roots based on master collapsed property
+      if (Array.isArray(allTreesData.paths)) {
+        const validIds = new Set(allTreesData.paths.map((p) => String(p.id)));
+        pruneRemovedPathState(validIds);
+        allTreesData.paths.forEach((p) => {
+          const pid = String(p.id);
+          if (!p.collapsed) {
+            expandedRoots.add(pid);
+          } else {
+            expandedRoots.delete(pid);
+          }
+        });
+      }
+
+      // Default currentPath to first available tree root if empty or invalid
+      if (!currentPath || !findNodeAcrossTrees(currentPath)) {
+        const firstTree = allTreesData.trees?.find((t) => t.path);
+        currentPath = firstTree ? firstTree.path : "";
+        historyStack = currentPath ? [currentPath] : [];
+        historyIndex = currentPath ? 0 : -1;
+      }
+
+      await syncLibraryCache();
+      renderAll();
+      if (notify) showToast("Trees refreshed", "info");
+    } else {
+      allTreesData = null;
+      renderAll();
+    }
+  } catch (err) {
+    console.error("[files_UI] Failed to load trees:", err);
+    if (isFilesUIOpen()) showToast("Failed to load book folders: " + err.message, "error");
+  }
+}
+
+// --- Navigation Logic ---
+function navigateTo(path, recordHistory = true) {
+  if (!path) return;
+  const nextKey = normalizePathKey(path);
+  const currKey = normalizePathKey(currentPath);
+  const histKey = historyIndex >= 0 ? normalizePathKey(historyStack[historyIndex]) : "";
+  if (recordHistory && (historyStack.length === 0 || (nextKey !== currKey && nextKey !== histKey))) {
+    if (historyIndex < historyStack.length - 1) {
+      historyStack = historyStack.slice(0, historyIndex + 1);
+    }
+    historyStack.push(path);
+    historyIndex = historyStack.length - 1;
+  }
+  currentPath = path;
+  contentView = "directory";
+
+  // Auto-expand path ancestors in tree (single-pass lookup)
+  const info = findNodeWithAncestors(path);
+  if (info && info.root) {
+    expandedRoots.add(String(info.root.id));
+    for (const anc of info.ancestors) {
+      if (anc?.path) expandedFolders.add(anc.path);
+    }
+  }
+
+  renderAll();
+  scheduleFolderRefresh();
+}
+
+function goBack() {
+  if (historyIndex > 0) {
+    historyIndex--;
+    currentPath = historyStack[historyIndex];
+    contentView = "directory";
+    renderAll();
+    scheduleFolderRefresh();
+  }
+}
+
+function goForward() {
+  if (historyIndex < historyStack.length - 1) {
+    historyIndex++;
+    currentPath = historyStack[historyIndex];
+    contentView = "directory";
+    renderAll();
+    scheduleFolderRefresh();
+  }
+}
+
+function goUp() {
+  if (!currentPath) return;
+  const info = findNodeWithAncestors(currentPath);
+  if (!info || !info.ancestors || info.ancestors.length <= 1) return;
+  const parentNode = info.ancestors[info.ancestors.length - 2];
+  if (parentNode?.path) {
+    navigateTo(parentNode.path);
+  }
+}
+
+// --- API Actions ---
+/**
+ * Triggers the native OS folder picker via files_api.py.
+ */
+async function handlePickFolderNative() {
+  try {
+    showToast("Opening folder browser...", "info", 2000);
+    const res = await fetchJSON("/api/explorer/pick-folder", { method: "POST" });
+    if (res && res.path) {
+      await scanAndLoadFolder(res.path);
+    }
+  } catch (err) {
+    console.error("[files_UI] Native folder picker error:", err);
+    showToast("Folder dialog error: " + err.message, "error");
+  }
+}
+
+/**
+ * Fallback prompt to manually paste or type a folder path.
+ */
+async function handlePromptFolderPath() {
+  const input = window.prompt("Enter or paste book folder path:", currentPath || "");
+  if (input && input.trim()) {
+    await scanAndLoadFolder(input.trim());
+  }
+}
+
+/**
+ * Scans a given folder path via files_api.py, registers it, and renders multi-root tree.
+ */
+async function scanAndLoadFolder(folderPath, pathId = null) {
+  cancelScheduledFolderRefresh();
+  contentView = "directory";
+  try {
+    showToast("Scanning folder for EPUBs...", "info");
+    const payload = { path: folderPath };
+    if (pathId) payload.id = String(pathId);
+
+    const res = await fetchJSON("/api/explorer/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (res) {
+      if (res.all_trees) {
+        ++treeLoadRevision;
+        allTreesData = res.all_trees;
+        for (const root of allTreesData.trees || []) stampRootTree(root);
+        rebuildTreeTotals();
+      } else {
+        await reloadTree(false);
+      }
+
+      currentPath = res.data?.root_path || folderPath;
+      historyStack = [currentPath];
+      historyIndex = 0;
+      if (res.id) expandedRoots.add(String(res.id));
+
+      await syncLibraryCache();
+      renderAll();
+      showToast(`Scanned ${res.data?.total_books ?? 0} books in ${res.data?.root_name || "folder"}`, "success");
+    }
+  } catch (err) {
+    console.error("[files_UI] Folder scan error:", err);
+    showToast("Scan failed: " + err.message, "error");
+  }
+}
+
+/**
+ * Rescans one library path and its descendants without changing the visible view.
+ */
+async function handleRefreshRoot(pathId) {
+  if (treeRefreshTask) return;
+  const root = allTreesData?.trees?.find((item) => String(item.id) === String(pathId));
+  if (!root) return;
+  const request = { id: String(root.id), rootPath: root.path, name: root.name, cacheSession: root.cache_session };
+  treeRefreshTask = request;
+  cancelScheduledFolderRefresh();
+  updateFolderRefreshUI();
+  try {
+    // Finish an ongoing shallow refresh before starting the full scan.
+    await folderRefreshTask?.promise;
+    if (
+      !allTreesData?.trees?.some(
+        (item) => String(item.id) === request.id && normalizePathKey(item.path) === normalizePathKey(request.rootPath)
+      )
+    ) {
+      return;
+    }
+    const res = await fetchJSON(`/api/explorer/path/${encodeURIComponent(request.id)}/rescan`, { method: "POST" });
+    const refreshed = applyTreeRefresh(res, request);
+    if (refreshed) {
+      treeRefreshTimes.set(treeRefreshKey({ ...request, cacheSession: refreshed.cache_session }), performance.now());
+      folderRefreshError = null;
+      if (isFilesUIOpen()) {
+        renderAll();
+        showToast(`Rescanned ${refreshed.name}: ${refreshed.total_books} books`, "success", 1800);
+      }
+    }
+  } catch (err) {
+    console.warn("[files_UI] Library path rescan failed:", err);
+    if (isFilesUIOpen()) showToast("Library path rescan failed: " + err.message, "error");
+  } finally {
+    treeRefreshTask = null;
+    resumePendingFolderRefresh();
+  }
+}
+
+/**
+ * Unregisters a root path from the library.
+ */
+async function handleDeleteRoot(pathId, rootName) {
+  const confirmMsg = `Remove "${rootName}" from Book Explorer?\n\n(No files on your disk will be deleted)`;
+  if (!window.confirm(confirmMsg)) return;
+
+  cancelScheduledFolderRefresh();
+  try {
+    showToast(`Removing ${rootName}...`, "info", 1000);
+    const res = await fetchJSON(`/api/explorer/path/${encodeURIComponent(pathId)}`, { method: "DELETE" });
+    if (res && res.all_trees) {
+      ++treeLoadRevision;
+      allTreesData = res.all_trees;
+      for (const root of allTreesData.trees || []) stampRootTree(root);
+      rebuildTreeTotals();
+      pruneRemovedPathState(new Set((allTreesData.trees || []).map((t) => String(t.id))));
+
+      if (currentPath && !findNodeAcrossTrees(currentPath)) {
+        currentPath = allTreesData.trees[0]?.path || "";
+        historyStack = currentPath ? [currentPath] : [];
+        historyIndex = currentPath ? 0 : -1;
+      }
+
+      await syncLibraryCache();
+      renderAll();
+      showToast(`Removed "${rootName}" from list`, "info");
+    }
+  } catch (err) {
+    console.error("[files_UI] Delete path failed:", err);
+    showToast("Failed to remove path: " + err.message, "error");
+  }
+}
+
+/**
+ * Opens a folder or file in the native operating system file explorer.
+ */
+async function handleOpenInOS(targetPath) {
+  if (!targetPath) return;
+  try {
+    const res = await fetchJSON("/api/explorer/open-in-os", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: targetPath }),
+    });
+    if (res && res.status === "ok") {
+      showToast("Opened in File Explorer", "info", 1200);
+    }
+  } catch (err) {
+    console.warn("[files_UI] Open in OS failed:", err);
+    showToast("Could not open in OS explorer: " + err.message, "error");
+  }
+}
+
+/**
+ * 1-Click adds book to shelf.
+ */
+async function handleAddBookToShelf(epubPath) {
+  const key = normalizePathKey(epubPath);
+  if (!key || pendingShelfPaths.has(key)) return;
+  pendingShelfPaths.add(key);
+  try {
+    showToast("Adding book to shelf...", "info", 1500);
+    const res = await fetchJSON("/api/explorer/add-to-shelf", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ epub_path: epubPath }),
+    });
+
+    if (res && res.book) {
+      libraryCache.set(key, res.book);
+      const srcKey = normalizePathKey(res.book.source_path);
+      if (srcKey) libraryCache.set(srcKey, res.book);
+      const pathKey = normalizePathKey(res.book.path);
+      if (pathKey) libraryCache.set(pathKey, res.book);
+      showToast("Added to library shelf!", "success");
+
+      // loadLibrary() already dispatches lr-library-change
+      await loadLibrary();
+
+      // Refresh card badge
+      renderActiveDirectory();
+    }
+  } catch (err) {
+    console.error("[files_UI] Add to shelf failed:", err);
+    showToast("Failed to add book: " + err.message, "error");
+  } finally {
+    pendingShelfPaths.delete(key);
+  }
+}
+
+/**
+ * Double click or Open button: adds to shelf and selects document to start reading immediately.
+ */
+async function handleOpenBookDirect(epubPath) {
+  const key = normalizePathKey(epubPath);
+  if (!key || pendingShelfPaths.has(key)) return;
+  pendingShelfPaths.add(key);
+  const request = beginBookOpen();
+  try {
+    let book = getCachedBook(epubPath);
+    let wasNewlyAdded = false;
+    if (!book) {
+      showToast("Binding book to shelf...", "info", 1000);
+      const res = await fetchJSON("/api/explorer/add-to-shelf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ epub_path: epubPath }),
+      });
+      if (res && res.book) {
+        book = res.book;
+        wasNewlyAdded = true;
+        libraryCache.set(key, book);
+        const srcKey = normalizePathKey(book.source_path);
+        if (srcKey) libraryCache.set(srcKey, book);
+        const pathKey = normalizePathKey(book.path);
+        if (pathKey) libraryCache.set(pathKey, book);
+        // loadLibrary() already dispatches lr-library-change
+        await loadLibrary();
+      }
+    }
+
+    if (book) {
+      closeFilesUI();
+      if (typeof window !== "undefined" && typeof window.closeHistoryUI === "function") {
+        window.closeHistoryUI();
+      }
+      if (!wasNewlyAdded && typeof window !== "undefined" && typeof window.selectDocById === "function") {
+        await window.selectDocById(book.id, request);
+      } else {
+        await selectDocument(book, request);
+      }
+    }
+  } catch (err) {
+    console.error("[files_UI] Open book failed:", err);
+    showToast("Failed to open book: " + err.message, "error");
+  } finally {
+    pendingShelfPaths.delete(key);
+  }
+}
+
+// --- Path Management Working-List State & Save Logic ---
+function handleEnvNew() {
+  if (envSaving) return;
+  envWorkingPaths.push({
+    id: null,
+    file: "",
+    path: "",
+    name: "New Folder",
+    scanned_at: 0,
+    total_books: 0,
+    collapsed: false,
+    originalPath: "",
+    needsScan: true,
+  });
+  envSelectedIndex = envWorkingPaths.length - 1;
+  renderEnvVarsList();
+  handleEnvEdit();
+}
+
+async function handleEnvBrowse() {
+  if (envSaving) return;
+  try {
+    showToast("Opening folder browser...", "info", 1500);
+    const res = await fetchJSON("/api/explorer/pick-folder", { method: "POST" });
+    if (res && res.path) {
+      const selectedPath = res.path;
+      const folderName = extractPathName(selectedPath);
+      if (
+        envSelectedIndex >= 0 &&
+        envSelectedIndex < envWorkingPaths.length &&
+        !envWorkingPaths[envSelectedIndex].path
+      ) {
+        const target = envWorkingPaths[envSelectedIndex];
+        target.path = selectedPath;
+        target.name = folderName;
+        target.needsScan = !target.id || normalizePathKey(selectedPath) !== normalizePathKey(target.originalPath);
+      } else {
+        envWorkingPaths.push({
+          id: null,
+          file: "",
+          path: selectedPath,
+          name: folderName,
+          scanned_at: 0,
+          total_books: 0,
+          collapsed: false,
+          originalPath: "",
+          needsScan: true,
+        });
+        envSelectedIndex = envWorkingPaths.length - 1;
+      }
+      renderEnvVarsList();
+    }
+  } catch (err) {
+    console.error("[files_UI] Browse folder error:", err);
+    showToast("Browse failed: " + err.message, "error");
+  }
+}
+
+function handleEnvDelete() {
+  if (envSaving) return;
+  if (envSelectedIndex < 0 || envSelectedIndex >= envWorkingPaths.length) return;
+  envWorkingPaths.splice(envSelectedIndex, 1);
+  if (envSelectedIndex >= envWorkingPaths.length) {
+    envSelectedIndex = envWorkingPaths.length - 1;
+  }
+  renderEnvVarsList();
+}
+
+function handleEnvMoveUp() {
+  if (envSaving) return;
+  if (envSelectedIndex <= 0 || envSelectedIndex >= envWorkingPaths.length) return;
+  const temp = envWorkingPaths[envSelectedIndex];
+  envWorkingPaths[envSelectedIndex] = envWorkingPaths[envSelectedIndex - 1];
+  envWorkingPaths[envSelectedIndex - 1] = temp;
+  envSelectedIndex--;
+  renderEnvVarsList();
+}
+
+function handleEnvMoveDown() {
+  if (envSaving) return;
+  if (envSelectedIndex < 0 || envSelectedIndex >= envWorkingPaths.length - 1) return;
+  const temp = envWorkingPaths[envSelectedIndex];
+  envWorkingPaths[envSelectedIndex] = envWorkingPaths[envSelectedIndex + 1];
+  envWorkingPaths[envSelectedIndex + 1] = temp;
+  envSelectedIndex++;
+  renderEnvVarsList();
+}
+
+function handleEnvSortAZ() {
+  if (envSaving) return;
+  const selectedItem = envWorkingPaths[envSelectedIndex];
+  envWorkingPaths.sort((a, b) => {
+    const nameA = (a.name || a.path || "").toLowerCase();
+    const nameB = (b.name || b.path || "").toLowerCase();
+    return nameA.localeCompare(nameB);
+  });
+  envSelectedIndex = selectedItem ? envWorkingPaths.indexOf(selectedItem) : -1;
+  renderEnvVarsList();
+  showToast("Sorted paths A-Z", "info", 1200);
+}
+
+async function handleEnvOk() {
+  if (envSaving) return;
+  envSaving = true;
+  updateEnvButtons();
+
+  try {
+    showToast("Saving path settings...", "info");
+
+    // Filter blank rows and deduplicate by normalized path (keep user's first occurrence)
+    const seenPathKeys = new Set();
+    const dedupedWorking = [];
+    for (const p of envWorkingPaths) {
+      const trimmed = String(p.path || "").trim();
+      if (!trimmed) continue;
+      const key = normalizePathKey(trimmed);
+      if (!key || seenPathKeys.has(key)) continue;
+      seenPathKeys.add(key);
+      p.path = trimmed;
+      dedupedWorking.push(p);
+    }
+
+    // Scan any newly added or edited paths; abort save on any scan failure so broken id:null rows are never saved
+    for (const p of dedupedWorking) {
+      const pathChanged = normalizePathKey(p.path) !== normalizePathKey(p.originalPath);
+      if (!p.id || p.needsScan || pathChanged) {
+        try {
+          const payload = { path: p.path };
+          if (p.id) payload.id = String(p.id);
+          const scanRes = await fetchJSON("/api/explorer/scan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!scanRes || !scanRes.id) {
+            throw new Error("Scan did not return a valid library ID");
+          }
+          p.id = String(scanRes.id);
+          p.file = `tree_${p.id}.json`;
+          p.path = scanRes.data?.root_path || p.path;
+          p.total_books = scanRes.data?.total_books ?? 0;
+          p.name = scanRes.data?.root_name || p.name || extractPathName(p.path);
+          p.originalPath = p.path;
+          p.needsScan = false;
+          envDiskMutated = true;
+        } catch (err) {
+          console.warn("[files_UI] Scan failed while saving path:", p.path, err);
+          showToast(`Scan failed for "${p.path}": ${err.message}`, "error");
+          renderEnvVarsList();
+          return;
+        }
+      }
+    }
+
+    // Deduplicate final entries by string ID and strip transient UI fields
+    const seenIds = new Set();
+    const cleanPaths = [];
+    for (const p of dedupedWorking) {
+      const pid = p.id != null ? String(p.id).trim() : "";
+      if (!pid || seenIds.has(pid)) continue;
+      seenIds.add(pid);
+      cleanPaths.push({
+        id: pid,
+        file: p.file || `tree_${pid}.json`,
+        path: p.path,
+        name: p.name || extractPathName(p.path),
+        scanned_at: p.scanned_at || 0,
+        total_books: p.total_books || 0,
+        collapsed: Boolean(p.collapsed),
+      });
+    }
+
+    // Persist reordered/updated master paths (all trees stay visible; no active-path switch)
+    await fetchJSON("/api/explorer/paths/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths: cleanPaths }),
+    });
+
+    pruneRemovedPathState(seenIds);
+    cancelScheduledFolderRefresh();
+    envDiskMutated = false;
+    closePathManagementModal(true);
+    await reloadTree(true);
+    showToast("Paths updated successfully", "success");
+  } catch (err) {
+    console.error("[files_UI] Failed to save paths:", err);
+    showToast("Save paths failed: " + err.message, "error");
+  } finally {
+    envSaving = false;
+    updateEnvButtons();
+  }
+}
+
+// ==================== UI, RENDERING & EVENTS ====================
+
+// --- Column Resize & Layout Helpers ---
 function applyDetailsColWidths() {
   const template = detailsColTemplate();
   const minW = `${detailsRowMinWidth()}px`;
@@ -105,21 +1068,29 @@ function attachColResize(handle, key) {
     e.stopPropagation();
     const startX = e.clientX;
     const startW = colWidths[key];
+    let active = true;
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
     const onMove = (ev) => {
+      if (!active) return;
       colWidths[key] = Math.max(COL_MIN[key], Math.round(startW + (ev.clientX - startX)));
       applyDetailsColWidths();
     };
-    const onUp = () => {
+    const finish = () => {
+      if (!active) return;
+      active = false;
       document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointerup", finish);
+      document.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", finish);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       saveColWidths();
     };
     document.addEventListener("pointermove", onMove);
-    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointerup", finish);
+    document.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", finish);
   });
 }
 
@@ -133,99 +1104,7 @@ function colDividerCell() {
   return `<div class="relative h-full"><span class="absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-zinc-800"></span></div>`;
 }
 
-let colWidths = loadColWidths();
-syncColWidthsFromStorage();
-
-function itemType(item, isFolder) {
-  if (isFolder) return "File folder";
-  return "EPUB";
-}
-
-function getCachedBook(epubPath, fileName) {
-  if (epubPath && libraryCache.has(epubPath.toLowerCase())) return libraryCache.get(epubPath.toLowerCase());
-  if (fileName && libraryCache.has(fileName.toLowerCase())) return libraryCache.get(fileName.toLowerCase());
-  return null;
-}
-
-function shelfStatusLabel(item) {
-  const book = getCachedBook(item.path, item.name);
-  if (!book) return "Add";
-  const s = peekShelfStatus(book);
-  if (s === "hold" || s === "on hold") return "on hold";
-  if (s === "finished") return "finished";
-  return "reading";
-}
-
-function statusLabelClass(label) {
-  if (label === "Add") return "text-blue-400 hover:text-blue-300";
-  return "text-emerald-400 hover:text-emerald-300";
-}
-
-function itemStatus(item, isFolder) {
-  if (isFolder) return "";
-  return shelfStatusLabel(item);
-}
-
-function sortExplorerItems(items, asFolders) {
-  const mul = sortDir === "desc" ? -1 : 1;
-  return [...items].sort((a, b) => {
-    let av;
-    let bv;
-    if (sortKey === "size") {
-      av = a.size_bytes || 0;
-      bv = b.size_bytes || 0;
-      if (av !== bv) return (av - bv) * mul;
-    } else if (sortKey === "library") {
-      av = (a.root_name || "").toLowerCase();
-      bv = (b.root_name || "").toLowerCase();
-    } else if (sortKey === "type") {
-      av = itemType(a, asFolders).toLowerCase();
-      bv = itemType(b, asFolders).toLowerCase();
-    } else if (sortKey === "status") {
-      av = itemStatus(a, asFolders).toLowerCase();
-      bv = itemStatus(b, asFolders).toLowerCase();
-    } else {
-      av = (a.name || a.title || "").toLowerCase();
-      bv = (b.name || b.title || "").toLowerCase();
-    }
-    if (typeof av === "string") {
-      const cmp = av.localeCompare(bv, undefined, { numeric: true, sensitivity: "base" });
-      if (cmp !== 0) return cmp * mul;
-    }
-    return (a.name || "").localeCompare(b.name || "", undefined, { numeric: true, sensitivity: "base" });
-  });
-}
-
-function sortIndicator(key) {
-  if (sortKey !== key) return "";
-  return sortDir === "asc" ? " ▲" : " ▼";
-}
-
-/**
- * Sync the local cache of library books to know which EPUBs are already in the shelf.
- */
-async function syncLibraryCache() {
-  try {
-    const items = await fetchJSON(`/api/library?t=${Date.now()}`);
-    libraryCache.clear();
-    if (Array.isArray(items)) {
-      items.forEach((item) => {
-        if (item.source_path) {
-          libraryCache.set(item.source_path.toLowerCase(), item);
-        }
-        if (item.path) {
-          libraryCache.set(item.path.toLowerCase(), item);
-        }
-        if (item.fileName) {
-          libraryCache.set(item.fileName.toLowerCase(), item);
-        }
-      });
-    }
-  } catch (e) {
-    console.warn("[files_UI] Failed to sync library cache:", e);
-  }
-}
-
+// --- Modal Mounting & Event Wiring ---
 /**
  * Mounts the Explorer modal overlay into the document body if not already present.
  */
@@ -409,13 +1288,13 @@ export function mountFilesUI() {
 
               <!-- Right Button Stack (Windows style) -->
               <div class="flex flex-col gap-1.5 w-28 shrink-0 select-none">
-                <button id="feEnvNewBtn" class="px-2.5 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded text-zinc-200 transition-colors">
+                <button id="feEnvNewBtn" class="px-2.5 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded text-zinc-200 transition-colors disabled:opacity-40 disabled:pointer-events-none">
                   New
                 </button>
                 <button id="feEnvEditBtn" class="px-2.5 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded text-zinc-200 transition-colors disabled:opacity-40 disabled:pointer-events-none">
                   Edit
                 </button>
-                <button id="feEnvBrowseBtn" class="px-2.5 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded text-zinc-200 transition-colors">
+                <button id="feEnvBrowseBtn" class="px-2.5 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded text-zinc-200 transition-colors disabled:opacity-40 disabled:pointer-events-none">
                   Browse...
                 </button>
                 <button id="feEnvDeleteBtn" class="px-2.5 py-1 text-xs font-medium bg-red-900/30 hover:bg-red-800/50 border border-red-700/50 rounded text-red-300 transition-colors disabled:opacity-40 disabled:pointer-events-none">
@@ -429,7 +1308,7 @@ export function mountFilesUI() {
                   Move Down
                 </button>
                 <div class="my-1 border-t border-zinc-800"></div>
-                <button id="feEnvSortBtn" class="px-2.5 py-1 text-xs font-medium bg-blue-900/30 hover:bg-blue-800/50 border border-blue-700/50 rounded text-blue-300 transition-colors" title="Auto Sort Paths A-Z">
+                <button id="feEnvSortBtn" class="px-2.5 py-1 text-xs font-medium bg-blue-900/30 hover:bg-blue-800/50 border border-blue-700/50 rounded text-blue-300 transition-colors disabled:opacity-40 disabled:pointer-events-none" title="Auto Sort Paths A-Z">
                   Sort A-Z
                 </button>
               </div>
@@ -438,10 +1317,10 @@ export function mountFilesUI() {
 
           <!-- Footer: OK and Cancel buttons -->
           <div class="flex items-center justify-end gap-2 px-4 py-3 bg-zinc-950/60 border-t border-zinc-800">
-            <button id="feEnvOkBtn" class="px-5 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded shadow transition-colors">
+            <button id="feEnvOkBtn" class="px-5 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded shadow transition-colors disabled:opacity-40 disabled:pointer-events-none">
               OK
             </button>
-            <button id="feEnvCancelBtn" class="px-4 py-1.5 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded border border-zinc-700 transition-colors">
+            <button id="feEnvCancelBtn" class="px-4 py-1.5 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded border border-zinc-700 transition-colors disabled:opacity-40 disabled:pointer-events-none">
               Cancel
             </button>
           </div>
@@ -478,17 +1357,21 @@ function wireExplorerEvents() {
   document.getElementById("fePastePathBtn")?.addEventListener("click", handlePromptFolderPath);
 
   document.getElementById("feCopyPathBtn")?.addEventListener("click", () => {
-    if (currentPath) {
-      navigator.clipboard.writeText(currentPath).then(() => {
-        showToast("Path copied to clipboard", "success", 1200);
-      });
+    if (contentView === "search" && activeFilterQuery) return;
+    if (currentPath && navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(currentPath)
+        .then(() => showToast("Path copied to clipboard", "success", 1200))
+        .catch(() => showToast("Could not copy path", "error", 1500));
     }
   });
 
   document.getElementById("feRevealInOSBtn")?.addEventListener("click", () => {
+    if (contentView === "search" && activeFilterQuery) return;
     if (currentPath) handleOpenInOS(currentPath);
   });
   document.getElementById("feBannerOpenOSBtn")?.addEventListener("click", () => {
+    if (contentView === "search" && activeFilterQuery) return;
     if (currentPath) handleOpenInOS(currentPath);
   });
 
@@ -536,8 +1419,8 @@ function wireExplorerEvents() {
 
   // Path management modal toggle
   document.getElementById("fePathManagementBtn")?.addEventListener("click", openPathManagementModal);
-  document.getElementById("feEnvCloseBtn")?.addEventListener("click", closePathManagementModal);
-  document.getElementById("feEnvCancelBtn")?.addEventListener("click", closePathManagementModal);
+  document.getElementById("feEnvCloseBtn")?.addEventListener("click", () => closePathManagementModal());
+  document.getElementById("feEnvCancelBtn")?.addEventListener("click", () => closePathManagementModal());
 
   // Path management actions
   document.getElementById("feEnvNewBtn")?.addEventListener("click", handleEnvNew);
@@ -565,10 +1448,13 @@ function wireExplorerEvents() {
     if (e.key === "Escape") {
       closeFilesUI();
     } else if (e.altKey && e.key === "ArrowLeft") {
+      e.preventDefault();
       goBack();
     } else if (e.altKey && e.key === "ArrowRight") {
+      e.preventDefault();
       goForward();
     } else if (e.altKey && e.key === "ArrowUp") {
+      e.preventDefault();
       goUp();
     }
   });
@@ -581,620 +1467,7 @@ function wireExplorerEvents() {
   });
 }
 
-async function openPathManagementModal() {
-  const modal = document.getElementById("feEnvVarsModal");
-  if (!modal) return;
-  modal.classList.remove("hidden");
-
-  try {
-    const res = await fetchJSON(`/api/explorer/paths?t=${Date.now()}`);
-    envWorkingPaths = (res.paths || []).map((p) => ({ ...p }));
-  } catch (err) {
-    console.warn("[files_UI] Failed to load master paths:", err);
-    envWorkingPaths = [];
-  }
-
-  envSelectedIndex = envWorkingPaths.length > 0 ? 0 : -1;
-  renderEnvVarsList();
-  if (typeof renderIcons === "function") renderIcons();
-}
-
-function closePathManagementModal() {
-  const modal = document.getElementById("feEnvVarsModal");
-  if (modal) modal.classList.add("hidden");
-}
-
-function renderEnvVarsList() {
-  const listBox = document.getElementById("feEnvListBox");
-  if (!listBox) return;
-  listBox.innerHTML = "";
-
-  if (envWorkingPaths.length === 0) {
-    listBox.innerHTML = `<div class="p-4 text-center text-zinc-500 text-xs italic">No book paths registered.<br/>Click <strong>New</strong> or <strong>Browse...</strong> to add a path.</div>`;
-    updateEnvButtons();
-    return;
-  }
-
-  envWorkingPaths.forEach((item, idx) => {
-    const isSelected = idx === envSelectedIndex;
-
-    const row = document.createElement("div");
-    row.dataset.index = idx;
-    row.className = `flex items-center gap-2 px-2.5 py-1.5 rounded cursor-pointer transition-colors ${
-      isSelected
-        ? "bg-blue-600/35 text-blue-100 border border-blue-500/60 font-medium"
-        : "hover:bg-zinc-800/80 text-zinc-300 border border-transparent"
-    }`;
-
-    row.innerHTML = `
-      <span class="text-xs shrink-0">📁</span>
-      <div class="flex-1 min-w-0 flex items-center justify-between gap-2">
-        <span class="truncate font-mono text-[11px]" title="${item.path || ''}">${item.path || '(Empty Path - click Edit)'}</span>
-        ${item.total_books ? `<span class="text-[10px] text-zinc-500 bg-zinc-900 px-1 rounded shrink-0">${item.total_books} b.</span>` : ''}
-      </div>
-    `;
-
-    row.addEventListener("click", () => {
-      envSelectedIndex = idx;
-      renderEnvVarsList();
-    });
-
-    row.addEventListener("dblclick", () => {
-      envSelectedIndex = idx;
-      handleEnvEdit();
-    });
-
-    listBox.appendChild(row);
-  });
-
-  updateEnvButtons();
-}
-
-function updateEnvButtons() {
-  const editBtn = document.getElementById("feEnvEditBtn");
-  const deleteBtn = document.getElementById("feEnvDeleteBtn");
-  const upBtn = document.getElementById("feEnvMoveUpBtn");
-  const downBtn = document.getElementById("feEnvMoveDownBtn");
-
-  const hasSelection = envSelectedIndex >= 0 && envSelectedIndex < envWorkingPaths.length;
-  if (editBtn) editBtn.disabled = !hasSelection;
-  if (deleteBtn) deleteBtn.disabled = !hasSelection;
-  if (upBtn) upBtn.disabled = !hasSelection || envSelectedIndex === 0;
-  if (downBtn) downBtn.disabled = !hasSelection || envSelectedIndex === envWorkingPaths.length - 1;
-}
-
-function handleEnvNew() {
-  envWorkingPaths.push({
-    id: null,
-    file: "",
-    path: "",
-    name: "New Folder",
-    scanned_at: 0,
-    total_books: 0,
-  });
-  envSelectedIndex = envWorkingPaths.length - 1;
-  renderEnvVarsList();
-  handleEnvEdit();
-}
-
-function handleEnvEdit() {
-  if (envSelectedIndex < 0 || envSelectedIndex >= envWorkingPaths.length) return;
-  const listBox = document.getElementById("feEnvListBox");
-  const row = listBox?.children[envSelectedIndex];
-  if (!row) return;
-
-  const currentVal = envWorkingPaths[envSelectedIndex].path || "";
-  row.innerHTML = `
-    <span class="text-xs shrink-0">📁</span>
-    <input type="text" class="flex-1 bg-zinc-900 border border-blue-500 rounded px-2 py-0.5 text-xs text-white font-mono focus:outline-none" value="${currentVal.replace(/"/g, '&quot;')}" placeholder="e.g. D:\\Books\\LightNovels" />
-  `;
-
-  const input = row.querySelector("input");
-  if (input) {
-    input.focus();
-    input.select();
-
-    const commitChange = () => {
-      const newVal = input.value.trim();
-      envWorkingPaths[envSelectedIndex].path = newVal;
-      const parts = newVal.replace(/\\/g, "/").split("/").filter(Boolean);
-      envWorkingPaths[envSelectedIndex].name = parts[parts.length - 1] || "Folder";
-      renderEnvVarsList();
-    };
-
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        commitChange();
-      } else if (e.key === "Escape") {
-        renderEnvVarsList();
-      }
-    });
-    input.addEventListener("blur", commitChange, { once: true });
-  }
-}
-
-async function handleEnvBrowse() {
-  try {
-    showToast("Opening folder browser...", "info", 1500);
-    const res = await fetchJSON("/api/explorer/pick-folder", { method: "POST" });
-    if (res && res.path) {
-      const selectedPath = res.path;
-      if (envSelectedIndex >= 0 && envSelectedIndex < envWorkingPaths.length && !envWorkingPaths[envSelectedIndex].path) {
-        envWorkingPaths[envSelectedIndex].path = selectedPath;
-        const parts = selectedPath.replace(/\\/g, "/").split("/").filter(Boolean);
-        envWorkingPaths[envSelectedIndex].name = parts[parts.length - 1] || "Folder";
-      } else {
-        const parts = selectedPath.replace(/\\/g, "/").split("/").filter(Boolean);
-        envWorkingPaths.push({
-          id: null,
-          file: "",
-          path: selectedPath,
-          name: parts[parts.length - 1] || "Folder",
-          scanned_at: 0,
-          total_books: 0,
-        });
-        envSelectedIndex = envWorkingPaths.length - 1;
-      }
-      renderEnvVarsList();
-    }
-  } catch (err) {
-    console.error("[files_UI] Browse folder error:", err);
-    showToast("Browse failed: " + err.message, "error");
-  }
-}
-
-function handleEnvDelete() {
-  if (envSelectedIndex < 0 || envSelectedIndex >= envWorkingPaths.length) return;
-  envWorkingPaths.splice(envSelectedIndex, 1);
-  if (envSelectedIndex >= envWorkingPaths.length) {
-    envSelectedIndex = envWorkingPaths.length - 1;
-  }
-  renderEnvVarsList();
-}
-
-function handleEnvMoveUp() {
-  if (envSelectedIndex <= 0 || envSelectedIndex >= envWorkingPaths.length) return;
-  const temp = envWorkingPaths[envSelectedIndex];
-  envWorkingPaths[envSelectedIndex] = envWorkingPaths[envSelectedIndex - 1];
-  envWorkingPaths[envSelectedIndex - 1] = temp;
-  envSelectedIndex--;
-  renderEnvVarsList();
-}
-
-function handleEnvMoveDown() {
-  if (envSelectedIndex < 0 || envSelectedIndex >= envWorkingPaths.length - 1) return;
-  const temp = envWorkingPaths[envSelectedIndex];
-  envWorkingPaths[envSelectedIndex] = envWorkingPaths[envSelectedIndex + 1];
-  envWorkingPaths[envSelectedIndex + 1] = temp;
-  envSelectedIndex++;
-  renderEnvVarsList();
-}
-
-function handleEnvSortAZ() {
-  envWorkingPaths.sort((a, b) => {
-    const nameA = (a.name || a.path || "").toLowerCase();
-    const nameB = (b.name || b.path || "").toLowerCase();
-    return nameA.localeCompare(nameB);
-  });
-  renderEnvVarsList();
-  showToast("Sorted paths A-Z", "info", 1200);
-}
-
-async function handleEnvOk() {
-  try {
-    showToast("Saving path settings...", "info");
-    const validPaths = envWorkingPaths.filter((p) => p.path && p.path.trim());
-
-    // Scan any newly added paths that do not have an ID yet
-    for (const p of validPaths) {
-      if (!p.id) {
-        try {
-          const scanRes = await fetchJSON("/api/explorer/scan", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path: p.path }),
-          });
-          if (scanRes && scanRes.id) {
-            p.id = scanRes.id;
-            p.file = `tree_${scanRes.id}.json`;
-            p.total_books = scanRes.data?.total_books || 0;
-            p.name = scanRes.data?.root_name || p.name;
-          }
-        } catch (e) {
-          console.warn("[files_UI] Auto-scan for path failed:", p.path, e);
-        }
-      }
-    }
-
-    // Persist reordered/updated master paths (all trees stay visible; no active-path switch)
-    await fetchJSON("/api/explorer/paths/save", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ paths: validPaths }),
-    });
-
-    closePathManagementModal();
-    await reloadTree(true);
-    showToast("Paths updated successfully", "success");
-  } catch (err) {
-    console.error("[files_UI] Failed to save paths:", err);
-    showToast("Save paths failed: " + err.message, "error");
-  }
-}
-
-function updateViewButtons() {
-  const gridBtn = document.getElementById("feViewGridBtn");
-  const detailsBtn = document.getElementById("feViewDetailsBtn");
-  if (!gridBtn || !detailsBtn) return;
-
-  if (currentViewMode === "grid") {
-    gridBtn.className = "p-1.5 bg-zinc-800 text-blue-400 transition-colors";
-    detailsBtn.className = "p-1.5 hover:bg-zinc-800 text-zinc-400 transition-colors";
-  } else {
-    gridBtn.className = "p-1.5 hover:bg-zinc-800 text-zinc-400 transition-colors";
-    detailsBtn.className = "p-1.5 bg-zinc-800 text-blue-400 transition-colors";
-  }
-}
-
-
-/**
- * Triggers the native Windows folder picker via files_api.py.
- */
-async function handlePickFolderNative() {
-  try {
-    showToast("Opening folder browser...", "info", 2000);
-    const res = await fetchJSON("/api/explorer/pick-folder", { method: "POST" });
-    if (res && res.path) {
-      await scanAndLoadFolder(res.path);
-    }
-  } catch (err) {
-    console.error("[files_UI] Native folder picker error:", err);
-    showToast("Folder dialog error: " + err.message, "error");
-  }
-}
-
-/**
- * Fallback prompt to manually paste or type a folder path.
- */
-async function handlePromptFolderPath() {
-  const input = window.prompt("Enter or paste book folder path:", currentPath || "");
-  if (input && input.trim()) {
-    await scanAndLoadFolder(input.trim());
-  }
-}
-
-/**
- * Scans a given folder path via files_api.py, registers it, and renders multi-root tree.
- */
-async function scanAndLoadFolder(folderPath, pathId = null) {
-  contentView = "directory";
-  try {
-    showToast("Scanning folder for EPUBs...", "info");
-    const payload = { path: folderPath };
-    if (pathId) payload.id = String(pathId);
-
-    const res = await fetchJSON("/api/explorer/scan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-
-    if (res) {
-      if (res.all_trees) {
-        ++treeLoadRevision;
-        allTreesData = res.all_trees;
-      } else {
-        await reloadTree(false);
-      }
-
-      currentPath = folderPath;
-      historyStack = [currentPath];
-      historyIndex = 0;
-      if (res.id) expandedRoots.add(String(res.id));
-
-      await syncLibraryCache();
-      renderAll();
-      showToast(`Scanned ${res.data?.total_books ?? 0} books in ${res.data?.root_name || 'folder'}`, "success");
-    }
-  } catch (err) {
-    console.error("[files_UI] Folder scan error:", err);
-    showToast("Scan failed: " + err.message, "error");
-  }
-}
-
-/**
- * Rescans one library path and its descendants without changing the visible view.
- */
-async function handleRefreshRoot(pathId) {
-  if (treeRefreshTask) return;
-  const root = allTreesData?.trees?.find(item => String(item.id) === String(pathId));
-  if (!root) return;
-  const request = { id: String(root.id), rootPath: root.path, name: root.name, cacheSession: root.cache_session };
-  treeRefreshTask = request;
-  cancelScheduledFolderRefresh();
-  updateFolderRefreshUI();
-  try {
-    // Finish an ongoing shallow refresh before starting the full scan.
-    await folderRefreshTask?.promise;
-    if (!allTreesData?.trees?.some(item => String(item.id) === request.id && item.path === request.rootPath)) return;
-    const res = await fetchJSON(`/api/explorer/path/${encodeURIComponent(request.id)}/rescan`, { method: "POST" });
-    const refreshed = applyTreeRefresh(res, request);
-    if (refreshed) {
-      treeRefreshTimes.set(treeRefreshKey({ ...request, cacheSession: refreshed.cache_session }), performance.now());
-      folderRefreshError = null;
-      if (isFilesUIOpen()) {
-        renderAll();
-        showToast(`Rescanned ${refreshed.name}: ${refreshed.total_books} books`, "success", 1800);
-      }
-    }
-  } catch (err) {
-    console.warn("[files_UI] Library path rescan failed:", err);
-    if (isFilesUIOpen()) showToast("Library path rescan failed: " + err.message, "error");
-  } finally {
-    treeRefreshTask = null;
-    resumePendingFolderRefresh();
-  }
-}
-
-/**
- * Unregisters a root path from the library.
- */
-async function handleDeleteRoot(pathId, rootName) {
-  const confirmMsg = `Remove "${rootName}" from Book Explorer?\n\n(No files on your disk will be deleted)`;
-  if (!window.confirm(confirmMsg)) return;
-
-  try {
-    showToast(`Removing ${rootName}...`, "info", 1000);
-    const res = await fetchJSON(`/api/explorer/path/${pathId}`, { method: "DELETE" });
-    if (res && res.all_trees) {
-      ++treeLoadRevision;
-      allTreesData = res.all_trees;
-      expandedRoots.delete(String(pathId));
-
-      if (currentPath && !findNodeAcrossTrees(currentPath)) {
-        currentPath = allTreesData.trees[0]?.path || "";
-        historyStack = currentPath ? [currentPath] : [];
-        historyIndex = currentPath ? 0 : -1;
-      }
-
-      await syncLibraryCache();
-      renderAll();
-      showToast(`Removed "${rootName}" from list`, "info");
-    }
-  } catch (err) {
-    console.error("[files_UI] Delete path failed:", err);
-    showToast("Failed to remove path: " + err.message, "error");
-  }
-}
-
-function folderRefreshKey(request) {
-  return JSON.stringify([request.cacheSession, request.id, request.rootPath, request.path]);
-}
-
-function treeRefreshKey(request) {
-  return JSON.stringify([request.cacheSession, request.id, request.rootPath]);
-}
-
-function updateFolderRefreshUI() {
-  const info = findNodeAcrossTrees(currentPath);
-  const label = document.getElementById("feLastScanned");
-  if (label) {
-    const timestamp = Number(allTreesData?.last_scanned_at || 0);
-    label.textContent = timestamp > 0
-      ? `Last scanned: ${new Date(timestamp * 1000).toLocaleString()}` : "Last scanned: never";
-    label.title = "Last successful explorer scan across library folders";
-    if (treeRefreshTask) label.textContent += ` · Rescanning ${treeRefreshTask.name}…`;
-    else if (folderRefreshTask?.path === currentPath) label.textContent += " · Refreshing…";
-    else if (pendingFolderRefresh?.path === currentPath) label.textContent += " · Waiting to refresh…";
-    else if (folderRefreshError?.path === currentPath) {
-      label.textContent += " · Refresh failed";
-      label.title = folderRefreshError.message;
-    }
-  }
-  const folderButton = document.getElementById("feRefreshBtn");
-  if (folderButton) {
-    const searching = contentView === "search" && Boolean(activeFilterQuery);
-    folderButton.disabled = Boolean(folderRefreshTask || treeRefreshTask) || !info || searching;
-    folderButton.title = searching ? "Open a folder to refresh its contents" : "Refresh current folder";
-  }
-  const treeButton = document.getElementById("feTreeRefreshBtn");
-  if (treeButton) {
-    treeButton.disabled = Boolean(treeRefreshTask) || !info;
-    treeButton.title = info ? `Rescan ${info.root.name} and all subfolders` : "Rescan current library path and all subfolders";
-  }
-  for (const button of document.querySelectorAll("[data-rescan-root-id]")) {
-    button.disabled = Boolean(treeRefreshTask);
-  }
-}
-
-function rebuildTreeTotals() {
-  if (!allTreesData) return;
-  allTreesData.total_books = 0;
-  allTreesData.flat_list = [];
-  for (const root of allTreesData.trees || []) {
-    allTreesData.total_books += Number(root.total_books) || 0;
-    for (const book of root.flat_list || []) {
-      allTreesData.flat_list.push({ ...book, path_id: String(root.id), root_name: root.name });
-    }
-  }
-}
-
-function cancelScheduledFolderRefresh() {
-  clearTimeout(folderRefreshTimer);
-  folderRefreshTimer = null;
-  pendingFolderRefresh = null;
-}
-
-function scheduleFolderRefresh() {
-  cancelScheduledFolderRefresh();
-  if (!isFilesUIOpen() || (contentView === "search" && activeFilterQuery)) return;
-  folderRefreshTimer = setTimeout(() => {
-    folderRefreshTimer = null;
-    requestFolderRefresh();
-  }, 250);
-}
-
-function requestFolderRefresh(force = false) {
-  clearTimeout(folderRefreshTimer);
-  folderRefreshTimer = null;
-  if (!isFilesUIOpen()) return;
-  const info = findNodeAcrossTrees(currentPath);
-  if (!info || !info.root?.id) return;
-  const request = { id: String(info.root.id), rootPath: info.root.path, path: currentPath,
-    cacheSession: info.root.cache_session, force };
-  const lastRefresh = Math.max(folderRefreshTimes.get(folderRefreshKey(request)) ?? -Infinity,
-    treeRefreshTimes.get(treeRefreshKey(request)) ?? -Infinity);
-  if (!force && performance.now() - lastRefresh < FOLDER_REFRESH_COOLDOWN_MS) return;
-  if (treeRefreshTask) {
-    pendingFolderRefresh = request;
-    updateFolderRefreshUI();
-    return;
-  }
-  if (folderRefreshTask) {
-    if (folderRefreshTask.id !== request.id || folderRefreshTask.path !== request.path ||
-        folderRefreshTask.rootPath !== request.rootPath || folderRefreshTask.cacheSession !== request.cacheSession) {
-      pendingFolderRefresh = request;
-      updateFolderRefreshUI();
-    }
-    return;
-  }
-  request.promise = runFolderRefresh(request);
-}
-
-function applyTreeRefresh(res, request) {
-  if (!res?.data?.tree) throw new Error("Refresh returned no tree");
-  const root = allTreesData?.trees?.find(item => String(item.id) === request.id && item.path === request.rootPath);
-  const sameSession = root?.cache_session === res.data.cache_session;
-  if (!root || !(sameSession ? Number(res.data.revision || 0) >= Number(root.revision || 0)
-      : root.cache_session === request.cacheSession)) return null;
-  Object.assign(root, {
-    tree: res.data.tree, flat_list: res.data.flat_list || [], total_books: res.data.total_books || 0,
-    revision: res.data.revision, cache_session: res.data.cache_session,
-  });
-  allTreesData.last_scanned_at = Math.max(Number(allTreesData.last_scanned_at || 0), Number(res.last_scanned_at || 0));
-  rebuildTreeTotals();
-  if (!findNodeAcrossTrees(currentPath)) {
-    currentPath = root.path;
-    historyStack = [currentPath];
-    historyIndex = 0;
-  }
-  return root;
-}
-
-function resumePendingFolderRefresh() {
-  const next = pendingFolderRefresh;
-  pendingFolderRefresh = null;
-  updateFolderRefreshUI();
-  if (next && isFilesUIOpen() && currentPath === next.path &&
-      (next.force || contentView !== "search" || !activeFilterQuery)) {
-    requestFolderRefresh(next.force);
-  }
-}
-
-async function runFolderRefresh(request) {
-  folderRefreshTask = request;
-  folderRefreshError = null;
-  updateFolderRefreshUI();
-  try {
-    const res = await fetchJSON("/api/explorer/refresh-folder", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: request.id, path: request.path }),
-    });
-    const root = applyTreeRefresh(res, request);
-    if (root) {
-      folderRefreshTimes.set(folderRefreshKey({ ...request, cacheSession: root.cache_session }), performance.now());
-      // Keep the view chosen while this request was running, including search.
-      if (isFilesUIOpen()) renderAll();
-      if (request.force && isFilesUIOpen()) showToast("Folder refreshed", "success", 1200);
-    }
-  } catch (err) {
-    folderRefreshError = { path: request.path, message: err.message };
-    console.warn("[files_UI] Folder refresh failed:", err);
-    if (request.force && isFilesUIOpen()) showToast("Folder refresh failed: " + err.message, "error");
-  } finally {
-    folderRefreshTask = null;
-    resumePendingFolderRefresh();
-  }
-}
-
-/**
- * Opens a folder or file in the native operating system file explorer.
- */
-async function handleOpenInOS(targetPath) {
-  if (!targetPath) return;
-  try {
-    const res = await fetchJSON("/api/explorer/open-in-os", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: targetPath }),
-    });
-    if (res && res.status === "ok") {
-      showToast("Opened in File Explorer", "info", 1200);
-    }
-  } catch (err) {
-    console.warn("[files_UI] Open in OS failed:", err);
-    showToast("Could not open in OS explorer: " + err.message, "error");
-  }
-}
-
-/**
- * Loads all registered trees from the backend.
- */
-export async function reloadTree(notify = false) {
-  const revision = ++treeLoadRevision;
-  const startingSessions = new Map((allTreesData?.trees || []).map(root =>
-    [JSON.stringify([String(root.id), root.path]), root.cache_session]));
-  try {
-    const res = await fetchJSON(`/api/explorer/trees?t=${Date.now()}`);
-    if (revision !== treeLoadRevision) return;
-    if (res && res.data) {
-      // A delayed cache read must not replace a folder refresh that already finished.
-      for (let index = 0; index < (res.data.trees || []).length; index++) {
-        const root = res.data.trees[index];
-        const newer = allTreesData?.trees?.find(item => String(item.id) === String(root.id) && item.path === root.path);
-        if (newer && (newer.cache_session === root.cache_session
-            ? Number(newer.revision || 0) > Number(root.revision || 0)
-            : newer.cache_session !== startingSessions.get(JSON.stringify([String(root.id), root.path])))) {
-          res.data.trees[index] = newer;
-        }
-      }
-      res.data.last_scanned_at = Math.max(Number(res.data.last_scanned_at || 0), Number(allTreesData?.last_scanned_at || 0));
-      allTreesData = res.data;
-      rebuildTreeTotals();
-
-      // Initialize expanded state for roots based on master collapsed property
-      if (Array.isArray(allTreesData.paths)) {
-        allTreesData.paths.forEach((p) => {
-          const pid = String(p.id);
-          if (!p.collapsed) {
-            expandedRoots.add(pid);
-          } else {
-            expandedRoots.delete(pid);
-          }
-        });
-      }
-
-      // Default currentPath to first available tree root if empty or invalid
-      if (!currentPath || !findNodeAcrossTrees(currentPath)) {
-        const firstTree = allTreesData.trees?.find((t) => t.path);
-        currentPath = firstTree ? firstTree.path : "";
-        historyStack = currentPath ? [currentPath] : [];
-        historyIndex = currentPath ? 0 : -1;
-      }
-
-      await syncLibraryCache();
-      renderAll();
-      if (notify) showToast("Trees refreshed", "info");
-    } else {
-      allTreesData = null;
-      renderAll();
-    }
-  } catch (err) {
-    console.error("[files_UI] Failed to load trees:", err);
-  }
-}
-
+// --- Open / Close Lifecycle & Global Bindings ---
 /**
  * Checks whether the explorer modal is currently open.
  */
@@ -1239,13 +1512,191 @@ if (typeof window !== "undefined") {
   window.isFilesUIOpen = isFilesUIOpen;
 }
 
+// --- Path Management Modal UI ---
+async function openPathManagementModal() {
+  const modal = document.getElementById("feEnvVarsModal");
+  if (!modal) return;
+  envDiskMutated = false;
+  modal.classList.remove("hidden");
+
+  try {
+    const res = await fetchJSON(`/api/explorer/paths?t=${Date.now()}`);
+    envWorkingPaths = (res.paths || []).map((p) => ({
+      ...p,
+      originalPath: p.path || "",
+      needsScan: false,
+    }));
+  } catch (err) {
+    console.warn("[files_UI] Failed to load master paths:", err);
+    envWorkingPaths = [];
+  }
+
+  envSelectedIndex = envWorkingPaths.length > 0 ? 0 : -1;
+  renderEnvVarsList();
+  if (typeof renderIcons === "function") renderIcons();
+}
+
+function closePathManagementModal(force = false) {
+  if (envSaving && !force) return;
+  const modal = document.getElementById("feEnvVarsModal");
+  if (modal) modal.classList.add("hidden");
+  if (envDiskMutated) {
+    envDiskMutated = false;
+    void reloadTree(false);
+  }
+}
+
+function renderEnvVarsList() {
+  const listBox = document.getElementById("feEnvListBox");
+  if (!listBox) return;
+  listBox.innerHTML = "";
+
+  if (envWorkingPaths.length === 0) {
+    listBox.innerHTML = `<div class="p-4 text-center text-zinc-500 text-xs italic">No book paths registered.<br/>Click <strong>New</strong> or <strong>Browse...</strong> to add a path.</div>`;
+    updateEnvButtons();
+    return;
+  }
+
+  envWorkingPaths.forEach((item, idx) => {
+    const isSelected = idx === envSelectedIndex;
+
+    const row = document.createElement("div");
+    row.dataset.index = idx;
+    row.className = `flex items-center gap-2 px-2.5 py-1.5 rounded cursor-pointer transition-colors ${
+      isSelected
+        ? "bg-blue-600/35 text-blue-100 border border-blue-500/60 font-medium"
+        : "hover:bg-zinc-800/80 text-zinc-300 border border-transparent"
+    }`;
+
+    row.innerHTML = `
+      <span class="text-xs shrink-0">📁</span>
+      <div class="flex-1 min-w-0 flex items-center justify-between gap-2">
+        <span class="truncate font-mono text-[11px]" title="${escapeHtml(item.path || "")}">${escapeHtml(item.path || "(Empty Path - click Edit)")}</span>
+        ${item.total_books ? `<span class="text-[10px] text-zinc-500 bg-zinc-900 px-1 rounded shrink-0">${item.total_books} b.</span>` : ""}
+      </div>
+    `;
+
+    row.addEventListener("click", () => {
+      if (envSaving) return;
+      envSelectedIndex = idx;
+      renderEnvVarsList();
+    });
+
+    row.addEventListener("dblclick", () => {
+      if (envSaving) return;
+      envSelectedIndex = idx;
+      handleEnvEdit();
+    });
+
+    listBox.appendChild(row);
+  });
+
+  updateEnvButtons();
+}
+
+function updateEnvButtons() {
+  const newBtn = document.getElementById("feEnvNewBtn");
+  const editBtn = document.getElementById("feEnvEditBtn");
+  const browseBtn = document.getElementById("feEnvBrowseBtn");
+  const deleteBtn = document.getElementById("feEnvDeleteBtn");
+  const upBtn = document.getElementById("feEnvMoveUpBtn");
+  const downBtn = document.getElementById("feEnvMoveDownBtn");
+  const sortBtn = document.getElementById("feEnvSortBtn");
+  const okBtn = document.getElementById("feEnvOkBtn");
+  const cancelBtn = document.getElementById("feEnvCancelBtn");
+  const closeBtn = document.getElementById("feEnvCloseBtn");
+
+  const hasSelection = envSelectedIndex >= 0 && envSelectedIndex < envWorkingPaths.length;
+  if (newBtn) newBtn.disabled = envSaving;
+  if (editBtn) editBtn.disabled = envSaving || !hasSelection;
+  if (browseBtn) browseBtn.disabled = envSaving;
+  if (deleteBtn) deleteBtn.disabled = envSaving || !hasSelection;
+  if (upBtn) upBtn.disabled = envSaving || !hasSelection || envSelectedIndex === 0;
+  if (downBtn) downBtn.disabled = envSaving || !hasSelection || envSelectedIndex === envWorkingPaths.length - 1;
+  if (sortBtn) sortBtn.disabled = envSaving;
+  if (okBtn) okBtn.disabled = envSaving;
+  if (cancelBtn) cancelBtn.disabled = envSaving;
+  if (closeBtn) closeBtn.disabled = envSaving;
+}
+
+function handleEnvEdit() {
+  if (envSaving) return;
+  if (envSelectedIndex < 0 || envSelectedIndex >= envWorkingPaths.length) return;
+  const listBox = document.getElementById("feEnvListBox");
+  const editIdx = envSelectedIndex;
+  const row = listBox?.children[editIdx];
+  if (!row) return;
+
+  const currentVal = envWorkingPaths[editIdx].path || "";
+  row.textContent = "";
+
+  const icon = document.createElement("span");
+  icon.className = "text-xs shrink-0";
+  icon.textContent = "📁";
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className =
+    "flex-1 bg-zinc-900 border border-blue-500 rounded px-2 py-0.5 text-xs text-white font-mono focus:outline-none";
+  input.placeholder = "e.g. D:\\Books\\LightNovels";
+  input.value = currentVal;
+
+  row.appendChild(icon);
+  row.appendChild(input);
+
+  input.focus();
+  input.select();
+
+  let settled = false;
+
+  const commitChange = () => {
+    if (settled) return;
+    settled = true;
+    const newVal = input.value.trim();
+    const item = envWorkingPaths[editIdx];
+    if (item) {
+      item.path = newVal;
+      item.name = extractPathName(newVal);
+      item.needsScan = !item.id || normalizePathKey(newVal) !== normalizePathKey(item.originalPath);
+    }
+    renderEnvVarsList();
+  };
+
+  const cancelEdit = () => {
+    if (settled) return;
+    settled = true;
+    const item = envWorkingPaths[editIdx];
+    if (item && !item.id && !item.path) {
+      envWorkingPaths.splice(editIdx, 1);
+      if (envSelectedIndex >= envWorkingPaths.length) {
+        envSelectedIndex = envWorkingPaths.length - 1;
+      }
+    }
+    renderEnvVarsList();
+  };
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      commitChange();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelEdit();
+    }
+  });
+  input.addEventListener("blur", commitChange, { once: true });
+}
+
+// --- Main Explorer Rendering ---
 /**
  * Main render coordinator.
  */
 function renderAll() {
   updateHeaderBadges();
   renderAddressBreadcrumbs();
-  renderFolderTree();
+  renderFolderTree({ skipIcons: true });
   renderActiveDirectory();
   updateNavButtons();
   if (typeof renderIcons === "function") renderIcons();
@@ -1254,17 +1705,17 @@ function renderAll() {
 function updateHeaderBadges() {
   const badge = document.getElementById("feRootBadge");
   const countBadge = document.getElementById("feTotalBooksCount");
-  
+
   if (allTreesData && Array.isArray(allTreesData.trees)) {
     const rootCount = allTreesData.trees.length;
     if (badge) {
-      badge.textContent = `${rootCount} Librar${rootCount === 1 ? 'y' : 'ies'}`;
+      badge.textContent = `${rootCount} Librar${rootCount === 1 ? "y" : "ies"}`;
       badge.title = `${rootCount} registered folders`;
     }
     if (countBadge) {
       const total = allTreesData.total_books || 0;
       countBadge.textContent = total;
-      countBadge.title = `${total} book${total === 1 ? '' : 's'} across all libraries`;
+      countBadge.title = `${total} book${total === 1 ? "" : "s"} across all libraries`;
     }
   } else {
     if (badge) badge.textContent = "No folder loaded";
@@ -1272,6 +1723,20 @@ function updateHeaderBadges() {
       countBadge.textContent = "0";
       countBadge.title = "0 books";
     }
+  }
+}
+
+function updateViewButtons() {
+  const gridBtn = document.getElementById("feViewGridBtn");
+  const detailsBtn = document.getElementById("feViewDetailsBtn");
+  if (!gridBtn || !detailsBtn) return;
+
+  if (currentViewMode === "grid") {
+    gridBtn.className = "p-1.5 bg-zinc-800 text-blue-400 transition-colors";
+    detailsBtn.className = "p-1.5 hover:bg-zinc-800 text-zinc-400 transition-colors";
+  } else {
+    gridBtn.className = "p-1.5 hover:bg-zinc-800 text-zinc-400 transition-colors";
+    detailsBtn.className = "p-1.5 bg-zinc-800 text-blue-400 transition-colors";
   }
 }
 
@@ -1284,112 +1749,60 @@ function updateNavButtons() {
   if (fwdBtn) fwdBtn.disabled = historyIndex >= historyStack.length - 1;
 
   if (upBtn) {
-    const info = findNodeAcrossTrees(currentPath);
-    const isAtRoot = !info || !info.root || !info.root.tree || info.root.tree.path === currentPath;
+    const info = findNodeWithAncestors(currentPath);
+    const isAtRoot = !info || !info.ancestors || info.ancestors.length <= 1;
     upBtn.disabled = isAtRoot;
   }
 }
 
-function navigateTo(path, recordHistory = true) {
-  if (!path) return;
-  if (recordHistory) {
-    if (historyIndex < historyStack.length - 1) {
-      historyStack = historyStack.slice(0, historyIndex + 1);
-    }
-    historyStack.push(path);
-    historyIndex = historyStack.length - 1;
-  }
-  currentPath = path;
-  contentView = "directory";
-
-  // Auto-expand path ancestors in tree
-  const info = findNodeAcrossTrees(path);
-  if (info && info.root) {
-    expandedRoots.add(String(info.root.id));
-    if (info.root.tree) {
-      let curr = info.node;
-      while (curr) {
-        expandedFolders.add(curr.path);
-        const parentP = getParentPath(info.root.tree, curr.path);
-        curr = parentP ? findNodeByPath(info.root.tree, parentP) : null;
-      }
-    }
-  }
-
-  renderAll();
-  scheduleFolderRefresh();
-}
-
-function goBack() {
-  if (historyIndex > 0) {
-    historyIndex--;
-    currentPath = historyStack[historyIndex];
-    contentView = "directory";
-    renderAll();
-    scheduleFolderRefresh();
+function setFolderActionButtonsEnabled(enabled) {
+  for (const id of ["feBannerOpenOSBtn", "feRevealInOSBtn", "feCopyPathBtn"]) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.disabled = !enabled;
+    btn.classList.toggle("opacity-30", !enabled);
+    btn.classList.toggle("pointer-events-none", !enabled);
   }
 }
 
-function goForward() {
-  if (historyIndex < historyStack.length - 1) {
-    historyIndex++;
-    currentPath = historyStack[historyIndex];
-    contentView = "directory";
-    renderAll();
-    scheduleFolderRefresh();
-  }
-}
-
-function goUp() {
-  if (!currentPath) return;
+function updateFolderRefreshUI() {
   const info = findNodeAcrossTrees(currentPath);
-  if (!info || !info.root || !info.root.tree) return;
-  if (info.root.tree.path === currentPath) return;
-
-  const parentPath = getParentPath(info.root.tree, currentPath);
-  if (parentPath) {
-    navigateTo(parentPath);
-  }
-}
-
-function getParentPath(node, targetPath, parent = null) {
-  if (!node) return null;
-  if (node.path === targetPath) return parent ? parent.path : null;
-  for (const sub of node.subfolders || []) {
-    const found = getParentPath(sub, targetPath, node);
-    if (found) return found;
-  }
-  return null;
-}
-
-function findNodeByPath(node, targetPath) {
-  if (!node) return null;
-  if (node.path === targetPath) return node;
-  for (const sub of node.subfolders || []) {
-    const res = findNodeByPath(sub, targetPath);
-    if (res) return res;
-  }
-  return null;
-}
-
-/**
- * Searches across all loaded trees to find the node and its owning root.
- */
-function findNodeAcrossTrees(targetPath) {
-  if (!allTreesData || !Array.isArray(allTreesData.trees) || !targetPath) return null;
-  for (const t of allTreesData.trees) {
-    if (t.tree) {
-      const found = findNodeByPath(t.tree, targetPath);
-      if (found) return { node: found, root: t };
-    } else if (t.path === targetPath) {
-      return { node: { name: t.name, path: t.path, is_dir: true, subfolders: [], files: [], book_count: t.total_books || 0 }, root: t };
+  const label = document.getElementById("feLastScanned");
+  if (label) {
+    const timestamp = Number(allTreesData?.last_scanned_at || 0);
+    label.textContent =
+      timestamp > 0 ? `Last scanned: ${new Date(timestamp * 1000).toLocaleString()}` : "Last scanned: never";
+    label.title = "Last successful explorer scan across library folders";
+    if (treeRefreshTask) label.textContent += ` · Rescanning ${treeRefreshTask.name}…`;
+    else if (folderRefreshTask && normalizePathKey(folderRefreshTask.path) === normalizePathKey(currentPath)) {
+      label.textContent += " · Refreshing…";
+    } else if (pendingFolderRefresh && normalizePathKey(pendingFolderRefresh.path) === normalizePathKey(currentPath)) {
+      label.textContent += " · Waiting to refresh…";
+    } else if (folderRefreshError && normalizePathKey(folderRefreshError.path) === normalizePathKey(currentPath)) {
+      label.textContent += " · Refresh failed";
+      label.title = folderRefreshError.message;
     }
   }
-  return null;
+  const folderButton = document.getElementById("feRefreshBtn");
+  if (folderButton) {
+    const searching = contentView === "search" && Boolean(activeFilterQuery);
+    folderButton.disabled = Boolean(folderRefreshTask || treeRefreshTask) || !info || searching;
+    folderButton.title = searching ? "Open a folder to refresh its contents" : "Refresh current folder";
+  }
+  const treeButton = document.getElementById("feTreeRefreshBtn");
+  if (treeButton) {
+    treeButton.disabled = Boolean(treeRefreshTask) || !info;
+    treeButton.title = info
+      ? `Rescan ${info.root.name} and all subfolders`
+      : "Rescan current library path and all subfolders";
+  }
+  for (const button of document.querySelectorAll("[data-rescan-root-id]")) {
+    button.disabled = Boolean(treeRefreshTask);
+  }
 }
 
 /**
- * Breadcrumb Address Bar
+ * Breadcrumb Address Bar (single-pass lookup)
  */
 function renderAddressBreadcrumbs() {
   const container = document.getElementById("feBreadcrumbList");
@@ -1401,8 +1814,8 @@ function renderAddressBreadcrumbs() {
     return;
   }
 
-  const info = findNodeAcrossTrees(currentPath);
-  if (!info || !info.root || !info.root.tree) {
+  const info = findNodeWithAncestors(currentPath);
+  if (!info || !info.ancestors || info.ancestors.length === 0) {
     const btn = document.createElement("button");
     btn.className = "px-1.5 py-0.5 rounded hover:bg-zinc-800 text-zinc-300 font-mono text-[11px] truncate max-w-[320px]";
     btn.textContent = currentPath;
@@ -1411,15 +1824,7 @@ function renderAddressBreadcrumbs() {
     return;
   }
 
-  const pathAncestors = [];
-  let curr = info.node;
-  while (curr) {
-    pathAncestors.unshift(curr);
-    const parentPath = getParentPath(info.root.tree, curr.path);
-    curr = parentPath ? findNodeByPath(info.root.tree, parentPath) : null;
-  }
-
-  pathAncestors.forEach((seg, idx) => {
+  info.ancestors.forEach((seg, idx) => {
     const btn = document.createElement("button");
     btn.className = `px-1.5 py-0.5 rounded hover:bg-zinc-800 transition-colors truncate max-w-[140px] ${
       idx === 0 ? "font-semibold text-blue-400 hover:text-blue-300" : "text-zinc-300 hover:text-white"
@@ -1429,7 +1834,7 @@ function renderAddressBreadcrumbs() {
     btn.addEventListener("click", () => navigateTo(seg.path));
     container.appendChild(btn);
 
-    if (idx < pathAncestors.length - 1) {
+    if (idx < info.ancestors.length - 1) {
       const sep = document.createElement("span");
       sep.className = "text-zinc-600 text-[10px]";
       sep.textContent = "›";
@@ -1442,7 +1847,7 @@ function renderAddressBreadcrumbs() {
  * Renders the Multi-Root Left Folder Tree.
  * Every registered main path is listed as a top-level library root!
  */
-function renderFolderTree() {
+function renderFolderTree({ skipIcons = false } = {}) {
   const container = document.getElementById("feTreeView");
   if (!container) return;
 
@@ -1459,7 +1864,8 @@ function renderFolderTree() {
       </div>
     `;
     container.querySelector("#feTreeAddEmptyBtn")?.addEventListener("click", handlePickFolderNative);
-    if (typeof renderIcons === "function") renderIcons();
+    updateFolderRefreshUI();
+    if (!skipIcons && typeof renderIcons === "function") renderIcons();
     return;
   }
 
@@ -1469,6 +1875,9 @@ function renderFolderTree() {
     const rootEl = createRootTreeSectionElement(rootTree);
     container.appendChild(rootEl);
   });
+
+  updateFolderRefreshUI();
+  if (!skipIcons && typeof renderIcons === "function") renderIcons();
 }
 
 /**
@@ -1480,7 +1889,7 @@ function createRootTreeSectionElement(rootTree) {
 
   const rootId = String(rootTree.id);
   const isRootExpanded = expandedRoots.has(rootId);
-  const isRootActive = currentPath === rootTree.path;
+  const isRootActive = normalizePathKey(currentPath) === normalizePathKey(rootTree.path);
   const hasTree = rootTree.tree != null;
   const hasSubfolders = hasTree && rootTree.tree.subfolders && rootTree.tree.subfolders.length > 0;
 
@@ -1494,12 +1903,12 @@ function createRootTreeSectionElement(rootTree) {
 
   // Expand / Collapse Chevron
   const caret = document.createElement("button");
-  caret.className = "w-4 h-4 flex items-center justify-center text-[10px] text-zinc-400 hover:text-white rounded hover:bg-zinc-800 shrink-0";
+  caret.className =
+    "w-4 h-4 flex items-center justify-center text-[10px] text-zinc-400 hover:text-white rounded hover:bg-zinc-800 shrink-0";
   caret.textContent = isRootExpanded ? "▾" : "▸";
   caret.title = isRootExpanded ? "Collapse library" : "Expand library";
 
-  caret.addEventListener("click", async (e) => {
-    e.stopPropagation();
+  const toggleRootExpand = async () => {
     const willExpand = !expandedRoots.has(rootId);
     if (willExpand) {
       expandedRoots.add(rootId);
@@ -1517,6 +1926,11 @@ function createRootTreeSectionElement(rootTree) {
     } catch (err) {
       console.warn("[files_UI] Failed to persist collapse state:", err);
     }
+  };
+
+  caret.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleRootExpand();
   });
 
   rootRow.appendChild(caret);
@@ -1537,7 +1951,8 @@ function createRootTreeSectionElement(rootTree) {
   // Book count badge
   if (rootTree.total_books != null) {
     const badge = document.createElement("span");
-    badge.className = "text-[10px] text-zinc-400 bg-zinc-900/90 border border-zinc-800 px-1.5 py-0.2 rounded font-mono shrink-0";
+    badge.className =
+      "text-[10px] text-zinc-400 bg-zinc-900/90 border border-zinc-800 px-1.5 py-0.2 rounded font-mono shrink-0";
     badge.textContent = rootTree.total_books;
     rootRow.appendChild(badge);
   }
@@ -1547,7 +1962,8 @@ function createRootTreeSectionElement(rootTree) {
   actions.className = "hidden group-hover:flex items-center gap-0.5 shrink-0 ml-1";
 
   const rescanBtn = document.createElement("button");
-  rescanBtn.className = "p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-blue-400 transition-colors disabled:opacity-30";
+  rescanBtn.className =
+    "p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-blue-400 transition-colors disabled:opacity-30";
   rescanBtn.title = "Rescan this library path and all subfolders";
   rescanBtn.setAttribute("aria-label", `Rescan ${rootTree.name || "library path"} and all subfolders`);
   rescanBtn.dataset.rescanRootId = rootId;
@@ -1556,6 +1972,7 @@ function createRootTreeSectionElement(rootTree) {
     e.stopPropagation();
     handleRefreshRoot(rootId);
   });
+  rescanBtn.addEventListener("dblclick", (e) => e.stopPropagation());
   actions.appendChild(rescanBtn);
 
   const deleteBtn = document.createElement("button");
@@ -1566,6 +1983,7 @@ function createRootTreeSectionElement(rootTree) {
     e.stopPropagation();
     handleDeleteRoot(rootId, rootTree.name || rootTree.path);
   });
+  deleteBtn.addEventListener("dblclick", (e) => e.stopPropagation());
   actions.appendChild(deleteBtn);
 
   rootRow.appendChild(actions);
@@ -1576,8 +1994,9 @@ function createRootTreeSectionElement(rootTree) {
     }
   });
 
-  rootRow.addEventListener("dblclick", () => {
-    caret.click();
+  rootRow.addEventListener("dblclick", (e) => {
+    e.stopPropagation();
+    toggleRootExpand();
   });
 
   wrap.appendChild(rootRow);
@@ -1616,7 +2035,7 @@ function createTreeNodeElement(node, depth = 1, rootId = "") {
   const wrap = document.createElement("div");
   wrap.className = "flex flex-col select-none";
 
-  const isActive = node.path === currentPath;
+  const isActive = normalizePathKey(node.path) === normalizePathKey(currentPath);
   const hasSub = node.subfolders && node.subfolders.length > 0;
   const isExpanded = expandedFolders.has(node.path);
 
@@ -1635,15 +2054,19 @@ function createTreeNodeElement(node, depth = 1, rootId = "") {
   }`;
   caret.textContent = hasSub ? (isExpanded ? "▾" : "▸") : "•";
 
+  const toggleSubExpand = () => {
+    if (expandedFolders.has(node.path)) {
+      expandedFolders.delete(node.path);
+    } else {
+      expandedFolders.add(node.path);
+    }
+    renderFolderTree();
+  };
+
   if (hasSub) {
     caret.addEventListener("click", (e) => {
       e.stopPropagation();
-      if (expandedFolders.has(node.path)) {
-        expandedFolders.delete(node.path);
-      } else {
-        expandedFolders.add(node.path);
-      }
-      renderFolderTree();
+      toggleSubExpand();
     });
   }
   row.appendChild(caret);
@@ -1651,7 +2074,7 @@ function createTreeNodeElement(node, depth = 1, rootId = "") {
   // Folder icon
   const icon = document.createElement("span");
   icon.className = "text-xs shrink-0";
-  icon.textContent = isActive ? "📂" : (isExpanded ? "📂" : "📁");
+  icon.textContent = isActive ? "📂" : isExpanded ? "📂" : "📁";
   row.appendChild(icon);
 
   // Name
@@ -1672,8 +2095,9 @@ function createTreeNodeElement(node, depth = 1, rootId = "") {
   row.addEventListener("click", () => navigateTo(node.path));
 
   if (hasSub) {
-    row.addEventListener("dblclick", () => {
-      caret.click();
+    row.addEventListener("dblclick", (e) => {
+      e.stopPropagation();
+      toggleSubExpand();
     });
   }
 
@@ -1722,6 +2146,7 @@ function renderActiveDirectory() {
 
   const info = findNodeAcrossTrees(currentPath);
   if (!info) {
+    setFolderActionButtonsEnabled(false);
     container.innerHTML = `
       <div class="flex-1 flex flex-col items-center justify-center text-center text-zinc-500 text-xs">
         <i data-lucide="folder-x" class="w-8 h-8 mb-2 opacity-40"></i>
@@ -1731,11 +2156,13 @@ function renderActiveDirectory() {
     if (bannerTitle) bannerTitle.textContent = "No folder selected";
     if (bannerPath) bannerPath.textContent = "";
     if (bannerStats) bannerStats.textContent = "0 items";
+    if (statusRight) statusRight.textContent = "";
     return;
   }
 
+  setFolderActionButtonsEnabled(true);
   const node = info.node;
-  const isRoot = info.root && info.root.path === node.path;
+  const isRoot = info.root && normalizePathKey(info.root.path) === normalizePathKey(node.path);
 
   // Update Top Banner of Content Area
   if (bannerTitle) bannerTitle.textContent = node.name || (isRoot ? info.root.name : "Folder");
@@ -1777,7 +2204,8 @@ function renderActiveDirectory() {
 
   if (hasSubfolders) {
     const subTitle = document.createElement("div");
-    subTitle.className = "text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-1.5";
+    subTitle.className =
+      "text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-1.5";
     subTitle.innerHTML = `<i data-lucide="folder" class="w-3.5 h-3.5 text-blue-400"></i> Folders (${subfolders.length})`;
     scroller.appendChild(subTitle);
 
@@ -1791,7 +2219,8 @@ function renderActiveDirectory() {
 
   if (hasFiles) {
     const booksTitle = document.createElement("div");
-    booksTitle.className = "text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-1.5";
+    booksTitle.className =
+      "text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-1.5";
     booksTitle.innerHTML = `<i data-lucide="book-open" class="w-3.5 h-3.5 text-blue-400"></i> Books (${files.length})`;
     scroller.appendChild(booksTitle);
 
@@ -1811,11 +2240,13 @@ function renderActiveDirectory() {
  */
 function createFolderTile(folderNode) {
   const el = document.createElement("div");
-  el.className = "flex items-center gap-2.5 p-2.5 bg-zinc-950/80 hover:bg-zinc-800/80 border border-zinc-800/80 rounded-lg cursor-pointer transition-all hover:border-zinc-700";
+  el.className =
+    "flex items-center gap-2.5 p-2.5 bg-zinc-950/80 hover:bg-zinc-800/80 border border-zinc-800/80 rounded-lg cursor-pointer transition-all hover:border-zinc-700";
+  const safeName = escapeHtml(folderNode.name);
   el.innerHTML = `
     <span class="text-xl">📁</span>
     <div class="flex-1 min-w-0">
-      <div class="text-xs font-medium text-zinc-200 truncate" title="${folderNode.name}">${folderNode.name}</div>
+      <div class="text-xs font-medium text-zinc-200 truncate" title="${safeName}">${safeName}</div>
       <div class="text-[10px] text-zinc-500">${folderNode.book_count || 0} books</div>
     </div>
   `;
@@ -1828,7 +2259,8 @@ function createFolderTile(folderNode) {
  */
 function createBookCard(file) {
   const card = document.createElement("div");
-  card.className = "group relative flex flex-col bg-zinc-950 border border-zinc-800 rounded-lg p-3 hover:border-blue-500/50 hover:bg-zinc-900/60 transition-all select-none shadow-sm";
+  card.className =
+    "group relative flex flex-col bg-zinc-950 border border-zinc-800 rounded-lg p-3 hover:border-blue-500/50 hover:bg-zinc-900/60 transition-all select-none shadow-sm";
 
   const statusLabel = itemStatus(file, false);
   const inShelf = statusLabel !== "Add";
@@ -1842,11 +2274,11 @@ function createBookCard(file) {
       </div>
       <div class="flex-1 min-w-0">
         <h4 class="text-xs font-semibold text-zinc-100 group-hover:text-blue-400 line-clamp-2 transition-colors leading-tight">
-          ${file.title || file.name}
+          ${escapeHtml(file.title || file.name)}
         </h4>
         <div class="flex items-center gap-1.5 mt-1 text-[10px] text-zinc-500">
-          <span>${file.size_formatted}</span>
-          ${file.root_name ? `<span class="truncate max-w-[90px] text-blue-400/80 bg-blue-950/40 px-1 rounded">• ${file.root_name}</span>` : ''}
+          <span>${escapeHtml(file.size_formatted || "")}</span>
+          ${file.root_name ? `<span class="truncate max-w-[90px] text-blue-400/80 bg-blue-950/40 px-1 rounded">• ${escapeHtml(file.root_name)}</span>` : ""}
         </div>
       </div>
     </div>
@@ -1875,14 +2307,16 @@ function createBookCard(file) {
   const addBtn = card.querySelector(".fe-add-btn");
   addBtn?.addEventListener("click", async (e) => {
     e.stopPropagation();
-    await handleAddBookToShelf(file.path, card);
+    await handleAddBookToShelf(file.path);
   });
+  addBtn?.addEventListener("dblclick", (e) => e.stopPropagation());
 
   const openBtn = card.querySelector(".fe-open-btn");
   openBtn?.addEventListener("click", async (e) => {
     e.stopPropagation();
     await handleOpenBookDirect(file.path);
   });
+  openBtn?.addEventListener("dblclick", (e) => e.stopPropagation());
 
   card.addEventListener("dblclick", async () => {
     await handleOpenBookDirect(file.path);
@@ -1900,7 +2334,8 @@ function createExplorerDetailsList(folders, files) {
   wrap.className = "flex-1 min-h-0 overflow-auto custom-scrollbar text-xs";
 
   const header = document.createElement("div");
-  header.className = "fe-details-row grid items-stretch bg-zinc-950 font-semibold text-zinc-400 border-b border-zinc-800 text-[11px] sticky top-0 z-10 select-none";
+  header.className =
+    "fe-details-row grid items-stretch bg-zinc-950 font-semibold text-zinc-400 border-b border-zinc-800 text-[11px] sticky top-0 z-10 select-none";
   header.style.gridTemplateColumns = detailsColTemplate();
   header.style.minWidth = `${detailsRowMinWidth()}px`;
   header.innerHTML = `
@@ -1951,14 +2386,16 @@ function createExplorerDetailsList(folders, files) {
 
 function createFolderDetailRow(folder) {
   const row = document.createElement("div");
-  row.className = "fe-details-row grid items-stretch hover:bg-zinc-900/80 transition-colors select-none cursor-pointer";
+  row.className =
+    "fe-details-row grid items-stretch hover:bg-zinc-900/80 transition-colors select-none cursor-pointer";
   row.style.gridTemplateColumns = detailsColTemplate();
   row.style.minWidth = `${detailsRowMinWidth()}px`;
-  const lib = folder.root_name || "";
+  const lib = escapeHtml(folder.root_name || "");
+  const safeFolderName = escapeHtml(folder.name);
   row.innerHTML = `
-    <div class="flex items-center gap-2 min-w-0 px-2 py-1.5" title="${folder.name}">
+    <div class="flex items-center gap-2 min-w-0 px-2 py-1.5" title="${safeFolderName}">
       <span class="text-sm shrink-0">📁</span>
-      <span class="truncate font-medium text-zinc-200">${folder.name}</span>
+      <span class="truncate font-medium text-zinc-200">${safeFolderName}</span>
     </div>
     ${colDividerCell()}
     <div class="flex items-center px-2 text-zinc-500 text-[10px] truncate" title="${lib}">${lib}</div>
@@ -1970,7 +2407,6 @@ function createFolderDetailRow(folder) {
     <div class="flex items-center px-2 text-zinc-500 text-[10px] truncate"></div>
   `;
   row.addEventListener("click", () => navigateTo(folder.path));
-  row.addEventListener("dblclick", () => navigateTo(folder.path));
   return row;
 }
 
@@ -1981,18 +2417,19 @@ function createBookDetailRow(file) {
   row.className = "fe-details-row grid items-stretch hover:bg-zinc-900/80 transition-colors select-none";
   row.style.gridTemplateColumns = detailsColTemplate();
   row.style.minWidth = `${detailsRowMinWidth()}px`;
-  const lib = file.root_name || "";
+  const lib = escapeHtml(file.root_name || "");
+  const safeFileName = escapeHtml(file.name);
   row.innerHTML = `
     <div class="flex items-center gap-2 min-w-0 px-2 py-1.5">
       <span class="text-sm shrink-0">📘</span>
-      <span class="truncate font-medium text-zinc-200">${file.name}</span>
+      <span class="truncate font-medium text-zinc-200">${safeFileName}</span>
     </div>
     ${colDividerCell()}
     <div class="flex items-center px-2 text-zinc-500 text-[10px] truncate" title="${lib}">${lib}</div>
     ${colDividerCell()}
     <div class="flex items-center px-2 text-zinc-400 text-[10px] truncate">${itemType(file, false)}</div>
     ${colDividerCell()}
-    <div class="flex items-center px-2 text-zinc-400 text-[10px] truncate">${file.size_formatted || ""}</div>
+    <div class="flex items-center px-2 text-zinc-400 text-[10px] truncate">${escapeHtml(file.size_formatted || "")}</div>
     ${colDividerCell()}
     <div class="flex items-center px-2">
       ${
@@ -2002,14 +2439,20 @@ function createBookDetailRow(file) {
       }
     </div>
   `;
-  row.querySelector(".fe-add-btn")?.addEventListener("click", (e) => {
+  const addBtn = row.querySelector(".fe-add-btn");
+  addBtn?.addEventListener("click", (e) => {
     e.stopPropagation();
-    handleAddBookToShelf(file.path, row);
+    handleAddBookToShelf(file.path);
   });
-  row.querySelector(".fe-open-btn")?.addEventListener("click", (e) => {
+  addBtn?.addEventListener("dblclick", (e) => e.stopPropagation());
+
+  const openBtn = row.querySelector(".fe-open-btn");
+  openBtn?.addEventListener("click", (e) => {
     e.stopPropagation();
     handleOpenBookDirect(file.path);
   });
+  openBtn?.addEventListener("dblclick", (e) => e.stopPropagation());
+
   row.addEventListener("dblclick", () => handleOpenBookDirect(file.path));
   return row;
 }
@@ -2020,20 +2463,32 @@ function createBookDetailRow(file) {
 function renderSearchResults(query) {
   const container = document.getElementById("feContentArea");
   const statusLeft = document.getElementById("feStatusLeft");
+  const statusRight = document.getElementById("feStatusRight");
   const bannerTitle = document.getElementById("feBannerTitle");
   const bannerPath = document.getElementById("feBannerPath");
   const bannerStats = document.getElementById("feBannerStats");
-  if (!container || !allTreesData || !allTreesData.flat_list) return;
+  const bannerIcon = document.getElementById("feBannerIcon");
+  if (!container) return;
 
+  setFolderActionButtonsEnabled(false);
+  if (statusRight) statusRight.textContent = "All registered libraries";
+  if (bannerIcon) bannerIcon.textContent = "🔎";
+
+  const flatList = Array.isArray(allTreesData?.flat_list) ? allTreesData.flat_list : [];
   const matches = sortExplorerItems(
-    allTreesData.flat_list.filter(
-      (b) => b.name.toLowerCase().includes(query) || (b.title && b.title.toLowerCase().includes(query))
+    flatList.filter(
+      (b) =>
+        String(b?.name || "").toLowerCase().includes(query) ||
+        String(b?.title || "").toLowerCase().includes(query)
     ),
     false
   );
 
   if (bannerTitle) bannerTitle.textContent = `Search: "${query}"`;
-  if (bannerPath) bannerPath.textContent = `Searching across all library paths`;
+  if (bannerPath) {
+    bannerPath.textContent = "Searching across all library paths";
+    bannerPath.title = "";
+  }
   if (bannerStats) bannerStats.textContent = `${matches.length} matches`;
 
   container.innerHTML = "";
@@ -2041,7 +2496,7 @@ function renderSearchResults(query) {
   if (matches.length === 0) {
     container.innerHTML = `
       <div class="flex-1 flex flex-col items-center justify-center p-8 text-center text-zinc-500 text-xs">
-        No books matched "${query}".
+        No books matched "${escapeHtml(query)}".
       </div>
     `;
     if (statusLeft) statusLeft.textContent = "0 matches";
@@ -2071,14 +2526,19 @@ function renderSearchResults(query) {
 
 function renderEmptyState() {
   const container = document.getElementById("feContentArea");
+  const statusLeft = document.getElementById("feStatusLeft");
+  const statusRight = document.getElementById("feStatusRight");
   const bannerTitle = document.getElementById("feBannerTitle");
   const bannerPath = document.getElementById("feBannerPath");
   const bannerStats = document.getElementById("feBannerStats");
   if (!container) return;
 
+  setFolderActionButtonsEnabled(false);
   if (bannerTitle) bannerTitle.textContent = "No Library Added";
   if (bannerPath) bannerPath.textContent = "Add a folder to begin";
   if (bannerStats) bannerStats.textContent = "0 items";
+  if (statusLeft) statusLeft.textContent = "Ready";
+  if (statusRight) statusRight.textContent = "";
 
   container.innerHTML = `
     <div class="flex-1 flex flex-col items-center justify-center text-center p-6">
@@ -2097,68 +2557,4 @@ function renderEmptyState() {
   `;
 
   container.querySelector("#feEmptyAddBtn")?.addEventListener("click", handlePickFolderNative);
-}
-
-/**
- * 1-Click adds book to shelf.
- */
-async function handleAddBookToShelf(epubPath, cardElement) {
-  try {
-    showToast("Adding book to shelf...", "info", 1500);
-    const res = await fetchJSON("/api/explorer/add-to-shelf", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ epub_path: epubPath }),
-    });
-
-    if (res && res.book) {
-      libraryCache.set(epubPath.toLowerCase(), res.book);
-      showToast("Added to library shelf!", "success");
-
-      // Signal library.js to refresh active shelf
-      await loadLibrary();
-      document.dispatchEvent(new CustomEvent("lr-library-change"));
-
-      // Refresh card badge
-      renderActiveDirectory();
-    }
-  } catch (err) {
-    console.error("[files_UI] Add to shelf failed:", err);
-    showToast("Failed to add book: " + err.message, "error");
-  }
-}
-
-/**
- * Double click or Open button: adds to shelf and selects document to start reading immediately.
- */
-async function handleOpenBookDirect(epubPath) {
-  const request = beginBookOpen();
-  try {
-    let book = libraryCache.get(epubPath.toLowerCase());
-    if (!book) {
-      showToast("Binding book to shelf...", "info", 1000);
-      const res = await fetchJSON("/api/explorer/add-to-shelf", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ epub_path: epubPath }),
-      });
-      if (res && res.book) {
-        book = res.book;
-        libraryCache.set(epubPath.toLowerCase(), book);
-        await loadLibrary();
-        document.dispatchEvent(new CustomEvent("lr-library-change"));
-      }
-    }
-
-    if (book) {
-      closeFilesUI();
-      if (typeof window !== "undefined" && typeof window.closeHistoryUI === "function") {
-        window.closeHistoryUI();
-      }
-      await selectDocument(book, request);
-    }
-  } catch (err) {
-    console.error("[files_UI] Open book failed:", err);
-    showToast("Failed to open book: " + err.message, "error");
-  }
 }

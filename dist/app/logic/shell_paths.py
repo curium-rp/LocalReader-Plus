@@ -6,7 +6,12 @@ from pathlib import Path
 
 
 def open_path_in_os(target_path: str) -> bool:
-    path = Path(target_path).resolve()
+    if not target_path or not str(target_path).strip():
+        return False
+    try:
+        path = Path(str(target_path).strip()).resolve()
+    except OSError:
+        return False
     if not path.exists():
         path = path.parent
     if not path.exists():
@@ -15,7 +20,8 @@ def open_path_in_os(target_path: str) -> bool:
         system = platform.system().lower()
         if system == "windows":
             if path.is_file():
-                subprocess.Popen(["explorer.exe", f"/select,{path}"], shell=False)
+                safe = str(path).replace('"', "")
+                subprocess.Popen(f'explorer.exe /select,"{safe}"', shell=False)
             else:
                 os.startfile(str(path))
         elif system == "darwin":

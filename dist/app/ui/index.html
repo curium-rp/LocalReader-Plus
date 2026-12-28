@@ -4,6 +4,11 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>LocalReader Plus</title>
+    <script>
+      if (/Mac/i.test(navigator.platform || navigator.userAgent)) {
+        document.documentElement.dataset.nativeFrame = "true";
+      }
+    </script>
     <!-- Local Dependencies -->
     <script src="lib/tailwindcss-with-all-plugins.js"></script>
     <script src="lib/lucide.min.js"></script>
@@ -75,6 +80,11 @@
               </button>
               <button type="button" class="menubar-item-btn" id="topbarOpenBookBtn">Open PDF…</button>
               <button type="button" class="menubar-item-btn" id="topbarExportAudioBtn">Export Audio…</button>
+              <div class="menubar-divider"></div>
+              <button type="button" class="menubar-item-btn" id="topbarResourcesBtn">
+                <span id="topbarResourcesLabel">Resources &amp; Updates…</span>
+                <span id="topbarResourcesDot" class="updates-tab-dot ml-auto hidden" aria-hidden="true"></span>
+              </button>
               <div class="menubar-divider" id="fileMenuRecentDivider" hidden></div>
               <div id="fileMenuRecentList"></div>
             </div>
@@ -142,6 +152,10 @@
             <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
           </button>
         </div>
+        <!-- Startup release notice (js/modules/update-notice.js); fixed on topbar right before the clock. -->
+        <button type="button" id="updateNoticeBtn" class="update-notice hidden" tabindex="-1">
+          <span class="update-notice-mark">!</span><span id="updateNoticeVersion"></span>
+        </button>
         <div id="osClock" class="os-clock" title="Local time" aria-live="polite">--:--</div>
         <div class="window-controls">
           <button type="button" id="winMinBtn" class="win-btn" title="Minimize">
@@ -167,10 +181,6 @@
       <aside class="sidebar bg-card flex flex-col">
         <div class="sidebar-chrome shrink-0">
           <div class="sidebar-tray">
-            <!-- One-time release notice (js/modules/update-notice.js); moves beside the topbar sidebar icon while the sidebar hides. -->
-            <button type="button" id="updateNoticeBtn" class="update-notice hidden" tabindex="-1">
-              <span class="update-notice-mark">!</span><span id="updateNoticeVersion"></span>
-            </button>
             <button
               type="button"
               id="sidebarAutoCollapseBtn"
@@ -1401,45 +1411,60 @@
         </div>
       </div>
     </div>
-    <!-- Voice Model Manager Modal -->
+    <!-- Resources & Updates Modal -->
     <div
       id="modelManagerModal"
-      class="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-[1500] hidden p-4 sm:p-6"
+      class="fixed top-[32px] right-0 bottom-0 left-0 bg-black/80 backdrop-blur-sm flex items-start justify-center z-[1500] hidden pt-8 sm:pt-12 pb-6 px-4 sm:px-6"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="modelManagerTitle"
     >
-      <div class="bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl flex flex-col w-full max-w-3xl max-h-[85vh] overflow-hidden relative">
-        <!-- Modal Header -->
-        <div class="p-4 md:p-5 border-b border-zinc-800 flex items-center justify-between bg-zinc-900/80 shrink-0">
-          <div class="flex items-center gap-2.5">
-            <div class="w-8 h-8 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400">
-              <i data-lucide="cpu" class="w-4 h-4"></i>
+      <div class="bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl flex flex-col w-full max-w-3xl max-h-full overflow-hidden relative">
+        <!-- Unified Modal Header with Tabs (pinned at fixed top offset; bottom adapts per tab) -->
+        <div class="px-4 py-3 md:px-5 min-h-[52px] border-b border-zinc-800 flex items-center justify-between gap-3 bg-zinc-900/80 shrink-0">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="w-7 h-7 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0">
+              <i data-lucide="package" class="w-4 h-4"></i>
             </div>
-            <div>
-              <h3 class="font-bold text-zinc-100 text-base leading-tight">Voice Models</h3>
-              <p class="text-xs text-zinc-400 mt-0.5">Manage, switch, or delete offline TTS models</p>
+            <h3 id="modelManagerTitle" class="font-bold text-zinc-100 text-sm tracking-wide leading-tight shrink-0">Resources</h3>
+            <div id="modelManagerTabs" class="model-manager-tabs" role="tablist" aria-label="Resources sections">
+              <button type="button" class="model-manager-tab is-on" role="tab" aria-selected="true" data-manager-tab="models">Voice Models</button>
+              <button type="button" class="model-manager-tab hidden" role="tab" aria-selected="false" data-manager-tab="packs">Languages</button>
+              <button type="button" class="model-manager-tab" role="tab" aria-selected="false" data-manager-tab="updates">
+                <span>Updates</span>
+                <span id="updatesTabDot" class="updates-tab-dot hidden" aria-hidden="true"></span>
+              </button>
             </div>
           </div>
           <button
             id="closeModelManagerModalBtn"
-            class="p-2 text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-colors inline-flex items-center justify-center"
-            title="Close"
+            class="p-1.5 text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-colors inline-flex items-center justify-center shrink-0"
+            title="Close (Esc)"
+            aria-label="Close"
           >
-            <i data-lucide="x" class="w-5 h-5"></i>
+            <i data-lucide="x" class="w-4 h-4"></i>
           </button>
         </div>
 
-        <!-- Hardware & Status Bar -->
-        <div class="px-5 py-2.5 bg-zinc-900/40 border-b border-zinc-800/80 flex items-center justify-between text-xs text-zinc-400 shrink-0">
-          <div class="flex items-center gap-2">
-            <span class="font-medium text-zinc-500 uppercase tracking-wider text-[10px]">Execution Unit:</span>
-            <span id="modelManagerHardwareBadge" class="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-zinc-800 text-zinc-300">CPU</span>
+        <!-- Tab Panel: Voice Models -->
+        <div id="managerPanelModels" class="manager-panel flex-1 min-h-0 flex flex-col" role="tabpanel" data-manager-panel="models">
+          <div class="px-5 py-2.5 bg-zinc-900/40 border-b border-zinc-800/80 flex items-center justify-between text-xs text-zinc-400 shrink-0">
+            <div class="flex items-center gap-2">
+              <span class="font-medium text-zinc-500 uppercase tracking-wider text-[10px]">Execution Unit:</span>
+              <span id="modelManagerHardwareBadge" class="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-zinc-800 text-zinc-300">CPU</span>
+            </div>
+            <div id="modelManagerStatusMsg" class="text-xs text-zinc-400"></div>
           </div>
-          <div id="modelManagerStatusMsg" class="text-xs text-zinc-400"></div>
+          <div id="modelManagerCardList" class="flex-1 overflow-y-auto p-4 md:p-5 space-y-3.5 custom-scrollbar">
+            <!-- Populated dynamically via downloader.js -->
+          </div>
         </div>
 
-        <!-- Model Cards List -->
-        <div id="modelManagerCardList" class="flex-1 overflow-y-auto p-4 md:p-5 space-y-3.5 custom-scrollbar">
-          <!-- Populated dynamically via ui.js -->
-        </div>
+        <!-- Tab Panel: Language Packages (revealed when /api/language-packs is offered) -->
+        <div id="managerPanelPacks" class="manager-panel language-pack-list custom-scrollbar hidden" role="tabpanel" data-manager-panel="packs"></div>
+
+        <!-- Tab Panel: App Updates & Dependencies -->
+        <div id="managerPanelUpdates" class="manager-panel updates-panel custom-scrollbar hidden" role="tabpanel" data-manager-panel="updates"></div>
       </div>
     </div>
 
@@ -1550,18 +1575,72 @@
       </div>
       <div class="typo-float-body custom-scrollbar space-y-2.5">
         <div class="typo-row">
-          <label class="typo-label">
+          <div class="typo-label">
             <span class="flex items-center gap-2">
               <i data-lucide="type" class="w-3.5 h-3.5"></i>
               <span data-i18n="sidebar.font_face">Font Face</span>
             </span>
-          </label>
-          <select
-            id="fontFamilySelect"
-            class="w-full bg-zinc-900 text-[11px] font-medium border border-zinc-800 rounded-md px-2 py-1 outline-none text-zinc-300 focus:border-blue-500"
-          >
-            <option value="Georgia">Georgia</option>
-          </select>
+            <div class="typo-font-source" role="tablist" aria-label="Font source">
+              <button
+                type="button"
+                id="fontSourceOsBtn"
+                class="typo-pp-btn active"
+                role="tab"
+                aria-selected="true"
+                title="System fonts"
+              >OS</button>
+              <button
+                type="button"
+                id="fontSourceCustomBtn"
+                class="typo-pp-btn"
+                role="tab"
+                aria-selected="false"
+                title="Custom fonts in userdata/fonts"
+              >Custom</button>
+            </div>
+          </div>
+          <div class="typo-font-controls">
+            <select
+              id="fontFamilySelect"
+              class="flex-1 min-w-0 bg-zinc-900 text-[11px] font-medium border border-zinc-800 rounded-md px-2 py-1 outline-none text-zinc-300 focus:border-blue-500"
+            >
+              <option value="Georgia">Georgia</option>
+            </select>
+            <button
+              type="button"
+              id="customFontEmptyAddBtn"
+              class="typo-font-empty-btn hidden"
+              title="Add font files (.ttf, .otf, .woff2, .woff)"
+            >
+              <i data-lucide="plus" class="w-3.5 h-3.5 shrink-0"></i>
+              <span>Add fonts…</span>
+            </button>
+            <button
+              type="button"
+              id="addCustomFontBtn"
+              class="typo-font-icon-btn"
+              title="Add font files (.ttf, .otf, .woff2, .woff)"
+              aria-label="Add font files"
+            >
+              <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+            </button>
+            <button
+              type="button"
+              id="openFontsFolderBtn"
+              class="typo-font-icon-btn hidden"
+              title="Open fonts folder"
+              aria-label="Open fonts folder"
+            >
+              <i data-lucide="folder-open" class="w-3.5 h-3.5"></i>
+            </button>
+            <input
+              type="file"
+              id="customFontFileInput"
+              class="hidden"
+              accept=".ttf,.otf,.woff,.woff2"
+              multiple
+            />
+          </div>
         </div>
 
         <div class="typo-row">

@@ -42,6 +42,7 @@ function _resetState() {
 }
 
 function _onPointerDown(direction, e) {
+  if (document.documentElement.dataset.nativeFrame === "true") return;
   if (e.button !== 0) return;
 
   // Drop a second pointerdown within DBLCLICK_MS so a double-click on the
@@ -89,6 +90,7 @@ function _onWindowPointerMove(e) {
 }
 
 export function initResizeBorders() {
+  if (document.documentElement.dataset.nativeFrame === "true") return;
   if (document.getElementById("windowResizeLayer")) return;
 
   const layer = document.createElement("div");

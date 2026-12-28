@@ -279,6 +279,68 @@ def read_roman_numerals(text: str) -> str:
     text = ROMAN_SINGLE.sub(lambda m: f"{m.group(1)} {num2words(ROMAN_VALUES[m.group(2)])}", text)
     return ROMAN_TOKEN.sub(replace, text)
 
+_SHIELD_TOKEN_RE = re.compile(r'<[A-Z_]+>')
+_SENTENCE_SPLIT_RE = re.compile(r'((?:[.!?]+["\'”’\)\]]*[ \t]+)|\n+)')
+_TITLE_WORD_RE = re.compile(r'\b[A-Za-z]{2,}\b')
+_STANDALONE_A_RE = re.compile(r'(?<![A-Za-z0-9.])A(?![A-Za-z0-9]|\.[A-Za-z])')
+_SENTENCE_START_RE = re.compile(r'(?:^|(?:[\n.!?:;—]|--)["\'”’)\]}]*)\s*["\'(\[{“‘]*$')
+_OPEN_ENCLOSURE = set('"\'([{“‘')
+
+
+def _lowercase_sentence(sentence: str) -> str:
+    """Lowercase an ALL-CAPS sentence to sentence case while preserving shield tokens and pronoun I."""
+    shields = []
+    def stash(match):
+        shields.append(match.group(0))
+        return f"\x00{len(shields) - 1}\x00"
+
+    masked = _SHIELD_TOKEN_RE.sub(stash, sentence)
+    words = re.findall(r'[A-Za-z]+', masked)
+    letters = ''.join(words)
+    if len(words) < 2 or not any(len(w) >= 2 for w in words):
+        return sentence
+    if sum(1 for ch in letters if ch.isupper()) <= len(letters) / 2:
+        return sentence
+
+    lowered = masked.lower()
+    lowered = re.sub(r'[a-z]', lambda m: m.group(0).upper(), lowered, count=1)
+    lowered = re.sub(r"\bi(?=(?:'(?:m|ve|ll|d))?\b)", "I", lowered)
+    return re.sub(r'\x00(\d+)\x00', lambda m: shields[int(m.group(1))], lowered)
+
+
+def normalize_all_caps(text: str) -> str:
+    """Lowercase sentences where more than half of letters are uppercase (e.g. chapter lead-ins)."""
+    if not text:
+        return text
+    parts = _SENTENCE_SPLIT_RE.split(text)
+    for i in range(0, len(parts), 2):
+        if parts[i]:
+            parts[i] = _lowercase_sentence(parts[i])
+    return "".join(parts)
+
+
+def fix_standalone_letter_a(text: str) -> str:
+    """Pronounce standalone capital 'A' as letter /eɪ/ ('eh' in eSpeak) when not an article."""
+    if not text or 'A' not in text:
+        return text
+
+    multi_words = _TITLE_WORD_RE.findall(_SHIELD_TOKEN_RE.sub(' ', text))
+    is_title_case = len(multi_words) >= 2 and all(w[0].isupper() and w[1:].islower() for w in multi_words)
+
+    def replace(match):
+        before = text[:match.start()]
+        after = text[match.end():]
+        if re.match(r'\s+[A-Za-z]', after):
+            if _SENTENCE_START_RE.search(before):
+                return 'A'
+            if before and before[-1] in _OPEN_ENCLOSURE:
+                return 'A'
+            if is_title_case and re.match(r'\s+[A-Z][a-z]', after):
+                return 'A'
+        return 'eh'
+
+    return _STANDALONE_A_RE.sub(replace, text)
+
 def collapse_letter_runs(match):
     word = match.group(0)
     # Keep Roman numerals (Chapter III, Henry VIII) and www; elongations collapse (Ahhhh -> Ahh)
@@ -639,6 +701,8 @@ def fix_special_formats(text: str, lang: str = "en") -> str:
             
         text = year_pattern.sub(split_year, text)
         text = read_roman_numerals(text)
+        text = normalize_all_caps(text)
+        text = fix_standalone_letter_a(text)
 
     return text
 

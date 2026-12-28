@@ -20,6 +20,14 @@ import { closeAllDrawers } from "./modules/ui.js";
 import { closeModelManagerModal } from "./modules/downloader.js";
 
 export function initShortcuts({ closeSearchMode, handleSearchPopupKeys, closeSidebarMiniPopups }) {
+  const isLibraryOverlayOpen = () => {
+    const feModal = document.getElementById("filesExplorerModal");
+    if (feModal && !feModal.classList.contains("hidden")) return true;
+    const histModal = document.getElementById("historyModal");
+    if (histModal && !histModal.classList.contains("hidden")) return true;
+    return false;
+  };
+
   // Suppress default webview mouse back (button 3) and forward (button 4) navigation
   const suppressMouseNav = (e) => {
     if (e.button === 3 || e.button === 4) {
@@ -146,6 +154,8 @@ export function initShortcuts({ closeSearchMode, handleSearchPopupKeys, closeSid
       }
     }
 
+    if (isLibraryOverlayOpen()) return;
+
     if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable) return;
   
   if (e.code === "Space") {
@@ -223,6 +233,7 @@ if ('mediaSession' in navigator) {
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if (isLibraryOverlayOpen()) return;
     closeSidebarMiniPopups();
     closeModelManagerModal();
   }

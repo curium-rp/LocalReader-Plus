@@ -3,6 +3,8 @@ Dependency Manager - On-demand FFMPEG installation
 Keeps the app lightweight by downloading FFMPEG only when needed for MP3 export.
 """
 import os
+import platform
+import subprocess
 import sys
 import requests
 import zipfile
@@ -24,8 +26,9 @@ _SUFFIX = ".exe" if IS_WINDOWS else ""
 FFMPEG_EXE = BIN_DIR / f"ffmpeg{_SUFFIX}"
 FFPROBE_EXE = BIN_DIR / f"ffprobe{_SUFFIX}"
 
-# Stable FFMPEG build from Gyan.dev
+# Stable FFMPEG build from Gyan.dev (Windows) and Martin Riedl static builds (macOS)
 FFMPEG_DOWNLOAD_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+MACOS_FFMPEG_BASE_URL = "https://ffmpeg.martin-riedl.de/redirect/latest/macos"
 
 class FFMPEGInstaller:
     """Handles automatic FFMPEG download and installation"""
@@ -52,7 +55,9 @@ class FFMPEGInstaller:
             if self.check_installed():
                 self._update_progress(1, 1, "Using system FFMPEG")
                 return True, None
-            return False, "FFmpeg required for MP3. Install via package manager (macOS: 'brew install ffmpeg', Linux: 'sudo apt install ffmpeg')."
+            if sys.platform == "darwin":
+                return self._install_macos()
+            return False, "FFmpeg required for MP3. Install via package manager (Linux: 'sudo apt install ffmpeg')."
 
         try:
             # 1. Create bin directory
@@ -116,6 +121,79 @@ class FFMPEGInstaller:
             return False, "Downloaded file is corrupted"
         except Exception as e:
             return False, f"Installation error: {str(e)}"
+
+    def _install_macos(self) -> tuple[bool, Optional[str]]:
+        """Download static macOS ffmpeg + ffprobe binaries into BIN_DIR."""
+        arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
+        tools = []
+        if not get_ffmpeg_path():
+            tools.append(("ffmpeg", FFMPEG_EXE))
+        if not get_ffprobe_path():
+            tools.append(("ffprobe", FFPROBE_EXE))
+        if not tools:
+            self._update_progress(1, 1, "Using system FFMPEG")
+            return True, None
+
+        BIN_DIR.mkdir(exist_ok=True)
+        temp_zip = None
+        part_path = None
+        try:
+            for idx, (tool_name, target_path) in enumerate(tools):
+                url = f"{MACOS_FFMPEG_BASE_URL}/{arch}/release/{tool_name}.zip"
+                temp_zip = BIN_DIR / f"{tool_name}_temp.zip"
+                part_path = BIN_DIR / f".{tool_name}.part"
+                self._update_progress(0, 0, f"Downloading {tool_name} ({idx + 1}/{len(tools)})...")
+                response = requests.get(url, stream=True, timeout=30)
+                response.raise_for_status()
+                total_size = int(response.headers.get("content-length", 0))
+                downloaded = 0
+                with open(temp_zip, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=32768):
+                        if chunk:
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            self._update_progress(downloaded, total_size, f"Downloading {tool_name}...")
+
+                self._update_progress(0, 1, f"Extracting {tool_name}...")
+                extracted = False
+                with zipfile.ZipFile(temp_zip, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        if Path(info.filename).name == tool_name:
+                            with zf.open(info) as src, open(part_path, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            extracted = True
+                            break
+                temp_zip.unlink(missing_ok=True)
+                temp_zip = None
+                if not extracted or not part_path.exists() or part_path.stat().st_size == 0:
+                    return False, f"Failed to extract {tool_name} binary."
+                os.chmod(part_path, 0o755)
+                if shutil.which("codesign"):
+                    subprocess.run(
+                        ["codesign", "--force", "--sign", "-", str(part_path)],
+                        capture_output=True,
+                        timeout=30,
+                    )
+                os.replace(part_path, target_path)
+                part_path = None
+
+            if not self.check_installed():
+                return False, "FFmpeg binaries not found after installation."
+            self._update_progress(1, 1, "Installation complete!")
+            return True, None
+        except requests.exceptions.RequestException as e:
+            return False, f"Download failed: {str(e)}"
+        except zipfile.BadZipFile:
+            return False, "Downloaded FFmpeg archive is corrupted"
+        except Exception as e:
+            return False, f"Installation error: {str(e)}"
+        finally:
+            if temp_zip is not None:
+                temp_zip.unlink(missing_ok=True)
+            if part_path is not None:
+                part_path.unlink(missing_ok=True)
     
     def _update_progress(self, current: int, total: int, message: str):
         """Internal helper to call progress callback"""

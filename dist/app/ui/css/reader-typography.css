@@ -103,7 +103,7 @@
 }
 
 .chapter-text n,
-.chapter-text .sentence {
+.chapter-text .sentence:not(s) {
   display: inline;
   transition: background-color 0.2s, color 0.2s;
   cursor: pointer;
@@ -118,12 +118,12 @@
   box-decoration-break: slice;
 }
 
-.chapter-text .sentence:hover {
+.chapter-text .sentence:not(s):hover {
   background-color: rgba(255, 255, 255, 0.05);
 }
 
 .chapter-text n.active-sentence,
-.chapter-text .sentence.active-sentence {
+.chapter-text .sentence.active-sentence:not(s) {
   background-color: var(--bg-active-sentence) !important;
   color: var(--text-active-sentence) !important;
   box-shadow: none !important;
@@ -131,10 +131,11 @@
   border: none !important;
 }
 
-/* Box tweaks only for inline sentences. Block sentences (e.g. <h1 class="sentence"><img></h1>)
-   must keep their own margin/padding, or the page reflows every time they gain/lose focus. */
+/* Box tweaks only for inline sentences. Block sentences (e.g. <h1 class="sentence"><img></h1>,
+   <s class="sentence">***</s>) must keep their own margin/padding, or the page reflows every
+   time they gain/lose focus. */
 .chapter-text n.active-sentence,
-.chapter-text .sentence.active-sentence:not(:is(h1, h2, h3, h4, h5, h6, p, div, figure, section, blockquote, li, hgroup)) {
+.chapter-text .sentence.active-sentence:not(:is(h1, h2, h3, h4, h5, h6, p, div, figure, section, blockquote, li, hgroup, s)) {
   padding-top: var(--highlight-pad-y);
   padding-bottom: var(--highlight-pad-y);
   padding-left: calc(0.09 * var(--reader-font-size));
@@ -225,11 +226,13 @@
   width: 100%;
   text-align: center !important;
   margin: 1em 0 !important;
+  padding: 0 !important;
   color: #71717a;
   letter-spacing: 0.5em;
   text-indent: 0.5em;
   font-size: 1.2em;
-  transition: all 0.4s ease;
+  cursor: pointer;
+  transition: color 0.2s ease, text-shadow 0.2s ease;
 }
 
 /* Prevent massive gaps when a header is the very first element on a page */
@@ -244,9 +247,23 @@
   margin-top: 0 !important;
 }
 
-.chapter-text s.active-sentence {
+/* Scene breaks keep their box geometry unchanged when active; active state uses
+   the calibrated theme color + glow indicator below instead of a background box. */
+.chapter-text s.active-sentence,
+.chapter-text s.sentence.active-sentence {
   background-color: transparent !important;
   box-shadow: none !important;
+  outline: none !important;
+  border: none !important;
+}
+
+.chapter-text .sentence:has(> .scene-break),
+.chapter-text .sentence.active-sentence:has(> .scene-break) {
+  background-color: transparent !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+  outline: none !important;
   border: none !important;
 }
 
@@ -606,6 +623,106 @@ body.horizontal-mode #textContent.chapter-text.horizontal s img.epub-image {
   background: rgba(37, 99, 235, 0.18);
 }
 
+.typo-font-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 0.45rem;
+  border: 1px solid #27272a;
+  background: #09090b;
+}
+
+.typo-font-source .typo-pp-btn {
+  border-color: transparent;
+  background: transparent;
+  padding: 0.14rem 0.42rem;
+  border-radius: 0.3rem;
+  text-transform: uppercase;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.typo-font-source .typo-pp-btn:hover:not(.active) {
+  color: #d4d4d8;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.typo-font-source .typo-pp-btn.active {
+  color: #60a5fa;
+  border-color: rgba(37, 99, 235, 0.55);
+  background: rgba(37, 99, 235, 0.18);
+}
+
+.typo-font-source .typo-pp-btn:focus-visible,
+.typo-font-icon-btn:focus-visible,
+.typo-font-empty-btn:focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: 1px;
+}
+
+.typo-font-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  width: 100%;
+}
+
+.typo-font-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 0.375rem;
+  border: 1px solid #27272a;
+  background: #18181b;
+  color: #a1a1aa;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.typo-font-icon-btn:hover:not(:disabled) {
+  color: #f4f4f5;
+  border-color: #52525b;
+  background: #27272a;
+}
+
+.typo-font-icon-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.typo-font-icon-btn:disabled,
+.typo-font-empty-btn:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+.typo-font-empty-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 0.5rem;
+  border-radius: 0.375rem;
+  border: 1px dashed #3f3f46;
+  background: #18181b;
+  color: #d4d4d8;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.typo-font-empty-btn:hover:not(:disabled) {
+  color: #ffffff;
+  border-color: #3b82f6;
+  background: rgba(37, 99, 235, 0.14);
+}
+
 .typo-margin-pair {
   display: flex;
   flex-direction: column;
@@ -696,71 +813,87 @@ body.horizontal-mode #textContent.chapter-text.horizontal s img.epub-image {
 
 /* =========================================================
    CALIBRATED THEME TEXT GLOW HIGHLIGHTS (< 1.45 Line-Height)
-===IF used line space set < 145% it will change to glow highlights*/
+   Also used as the active color/glow indicator for scene breaks (<s>)
+   at all line-heights so symbols light up without changing box layout. */
 
 
 /* Default Dark */
 /* Default Dark - Dimmed Lavender / Violet Glow */
 body.tight-highlight-mode .chapter-text n.active-sentence,
-body.tight-highlight-mode .chapter-text .sentence.active-sentence {
+body.tight-highlight-mode .chapter-text .sentence.active-sentence:not(s),
+.chapter-text s.active-sentence,
+.chapter-text .sentence.active-sentence:has(> .scene-break) {
   background-color: transparent !important;
-  padding: 0 !important;
-  border-radius: 0 !important;
   color: #c4b5fd !important;
   text-shadow: 0 0 3px rgba(168, 85, 247, 0.18) !important;
 }
-body.tight-highlight-mode .chapter-text .sentence:hover {
+body.tight-highlight-mode .chapter-text n.active-sentence,
+body.tight-highlight-mode .chapter-text .sentence.active-sentence:not(s) {
+  padding: 0 !important;
+  border-radius: 0 !important;
+}
+body.tight-highlight-mode .chapter-text .sentence:not(s):hover {
   background-color: transparent !important;
   text-shadow: 0 0 3px rgba(192, 132, 252, 0.1) !important;
 }
 
 /* Dark Soft (Subtle Silver Lift) */
-[data-theme="dark-soft"] body.tight-highlight-mode .chapter-text .active-sentence,
-[data-theme="dark-soft"] body.tight-highlight-mode .chapter-text n.active-sentence {
+[data-theme="dark-soft"] body.tight-highlight-mode .chapter-text .active-sentence:not(s),
+[data-theme="dark-soft"] body.tight-highlight-mode .chapter-text n.active-sentence,
+[data-theme="dark-soft"] .chapter-text s.active-sentence,
+[data-theme="dark-soft"] .chapter-text .sentence.active-sentence:has(> .scene-break) {
   color: #b4b4b8 !important;
   text-shadow: 0 0 4px rgba(255, 255, 255, 0.18) !important;
 }
-[data-theme="dark-soft"] body.tight-highlight-mode .chapter-text .sentence:hover {
+[data-theme="dark-soft"] body.tight-highlight-mode .chapter-text .sentence:not(s):hover {
   text-shadow: 0 0 3px rgba(255, 255, 255, 0.08) !important;
 }
 
 /* Soft White (Charcoal Ink Depth - No Electric Blue) */
-[data-theme="soft-white"] body.tight-highlight-mode .chapter-text .active-sentence,
-[data-theme="soft-white"] body.tight-highlight-mode .chapter-text n.active-sentence {
+[data-theme="soft-white"] body.tight-highlight-mode .chapter-text .active-sentence:not(s),
+[data-theme="soft-white"] body.tight-highlight-mode .chapter-text n.active-sentence,
+[data-theme="soft-white"] .chapter-text s.active-sentence,
+[data-theme="soft-white"] .chapter-text .sentence.active-sentence:has(> .scene-break) {
   color: #18181b !important;
   text-shadow: 0 0 4px rgba(0, 0, 0, 0.15) !important;
 }
-[data-theme="soft-white"] body.tight-highlight-mode .chapter-text .sentence:hover {
+[data-theme="soft-white"] body.tight-highlight-mode .chapter-text .sentence:not(s):hover {
   text-shadow: 0 0 3px rgba(0, 0, 0, 0.08) !important;
 }
 
 /* Sepia Contrast (Muted Amber) */
-[data-theme="sepia-contrast"] body.tight-highlight-mode .chapter-text .active-sentence,
-[data-theme="sepia-contrast"] body.tight-highlight-mode .chapter-text n.active-sentence {
+[data-theme="sepia-contrast"] body.tight-highlight-mode .chapter-text .active-sentence:not(s),
+[data-theme="sepia-contrast"] body.tight-highlight-mode .chapter-text n.active-sentence,
+[data-theme="sepia-contrast"] .chapter-text s.active-sentence,
+[data-theme="sepia-contrast"] .chapter-text .sentence.active-sentence:has(> .scene-break) {
   color: #1c150e !important;
   text-shadow: 0 0 4px rgba(180, 83, 9, 0.25) !important;
 }
-[data-theme="sepia-contrast"] body.tight-highlight-mode .chapter-text .sentence:hover {
+[data-theme="sepia-contrast"] body.tight-highlight-mode .chapter-text .sentence:not(s):hover {
   text-shadow: 0 0 3px rgba(180, 83, 9, 0.1) !important;
 }
 
 /* Sepia Soft (Warm Espresso) */
-[data-theme="sepia-soft"] body.tight-highlight-mode .chapter-text .active-sentence,
-[data-theme="sepia-soft"] body.tight-highlight-mode .chapter-text n.active-sentence {
+[data-theme="sepia-soft"] body.tight-highlight-mode .chapter-text .active-sentence:not(s),
+[data-theme="sepia-soft"] body.tight-highlight-mode .chapter-text n.active-sentence,
+[data-theme="sepia-soft"] .chapter-text s.active-sentence,
+[data-theme="sepia-soft"] .chapter-text .sentence.active-sentence:has(> .scene-break) {
   color: #382313 !important;
   text-shadow: 0 0 4px rgba(120, 53, 15, 0.2) !important;
 }
-[data-theme="sepia-soft"] body.tight-highlight-mode .chapter-text .sentence:hover {
+[data-theme="sepia-soft"] body.tight-highlight-mode .chapter-text .sentence:not(s):hover {
   text-shadow: 0 0 3px rgba(120, 53, 15, 0.08) !important;
 }
 
 /* Twilight (Soft Periwinkle) */
-[data-theme="twilight"] body.tight-highlight-mode .chapter-text .active-sentence,
-[data-theme="twilight"] body.tight-highlight-mode .chapter-text n.active-sentence {
+[data-theme="twilight"] body.tight-highlight-mode .chapter-text .active-sentence:not(s),
+[data-theme="twilight"] body.tight-highlight-mode .chapter-text n.active-sentence,
+[data-theme="twilight"] .chapter-text s.active-sentence,
+[data-theme="twilight"] .chapter-text .sentence.active-sentence:has(> .scene-break) {
   color: #cad1e7 !important;
   text-shadow: 0 0 4px rgba(130, 170, 255, 0.35) !important;
 }
-[data-theme="twilight"] body.tight-highlight-mode .chapter-text .sentence:hover {
+[data-theme="twilight"] body.tight-highlight-mode .chapter-text .sentence:not(s):hover {
   text-shadow: 0 0 3px rgba(130, 170, 255, 0.12) !important;
 }
 
@@ -803,4 +936,67 @@ body.tight-highlight-mode .chapter-text .sentence:hover {
 }
 #brToggleLabel.br-active {
   color: #ef4444 !important;
+}
+
+/* ── EPUB Parser v2 semantic spacing & extensible layout classes ──── */
+
+.chapter-text .epub-space-before {
+  margin-top: calc(var(--reader-paragraph-spacing, 1.1em) + 0.9em);
+}
+
+.chapter-text .epub-space-after {
+  margin-bottom: calc(var(--reader-paragraph-spacing, 1.1em) + 0.9em);
+}
+
+.chapter-text .epub-scene-gap {
+  margin-top: calc(var(--reader-paragraph-spacing, 1.1em) + 1.6em);
+}
+
+/* Avoid awkward blank gap when a spaced paragraph sits at the very start of a chapter */
+.chapter-text > :first-child:is(.epub-space-before, .epub-scene-gap) {
+  margin-top: 0;
+}
+
+/* Respect natural no-indent after a scene break in indent-follow mode (indent-all still wins) */
+.chapter-text.indent-on.indent-follow p:is(.epub-scene-gap, .epub-no-indent) {
+  text-indent: 0;
+}
+
+/* Extensible layout hooks (enabled via semantic_classes.py feature toggles) */
+.chapter-text .epub-align-center {
+  text-align: center;
+  text-indent: 0;
+}
+
+.chapter-text .epub-align-right {
+  text-align: right;
+  text-indent: 0;
+}
+
+.chapter-text .epub-smallcaps {
+  font-variant: small-caps;
+}
+
+.chapter-text .epub-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.chapter-text .epub-box {
+  padding: 0.75em 1em;
+  border-left: 3px solid currentColor;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.08);
+  margin: 1em 0;
+}
+
+.chapter-text .epub-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

@@ -1,0 +1,125 @@
+"""LocalReader-Plus EPUB Parser v2 (DOM-first Selectolax/Lexbor pipeline)."""
+from .block_ids import assign_epub_block_ids
+from .book_passes import (
+    apply_book_passes,
+    compact_empty_reader_pages_in_memory,
+    filter_reader_spine,
+    page_html_has_reader_content,
+    raw_chapter_worth_keeping,
+    remap_page_index,
+    stamp_peek_toc_targets,
+)
+from .chapter_pipeline import ChapterContext, nuke_inline_toc, run_chapter_pipeline
+from .css_analyzer import BookStyleSheet, EMPTY_STYLESHEET, StyleTraits, first_css_url
+from .dom import (
+    DeferredDomBatch,
+    apply_image_loading,
+    epub_image_html,
+    html_has_narrative_besides_media,
+    nodes_in_document_order,
+    replace_with_html,
+    safe_unwrap,
+)
+from .headings import normalize_headings
+from .pdf_phraser import PdfParseError, parse_pdf_document
+from .refn import (
+    REFN_VERSION,
+    analyze_book,
+    apply_ops,
+    document_name,
+    extract_footnote_html,
+    is_collection,
+    is_definition,
+    lookup_note,
+    note_index,
+    remap_note_pages,
+)
+from .ruby import normalize_ruby
+from .scene_breaks import (
+    classify_ornament_image,
+    clean_scene_break_contents,
+    detect_strict_scene_break,
+    image_size_from_bytes,
+    intercept_text_scene_breaks,
+    process_css_scene_breaks,
+    process_image_scene_breaks,
+    wrap_local_ornament_images,
+)
+from .search import (
+    escape_search_query,
+    group_search_matches,
+    html_to_search_text,
+    search_pages_text,
+)
+from .semantic_classes import HEADING_TAGS, ORNAMENT_KEYWORDS, PROTECTED_CLASSES
+from .toc import (
+    assign_toc_target_ids,
+    build_toc_normalizer_inputs,
+    ensure_toc_normalizer_inputs,
+    generate_toc,
+    norm_epub_path,
+    parse_epub_toc,
+)
+from .xhtml_preclean import decode_xhtml, pre_parse_clean
+
+__all__ = [
+    "BookStyleSheet",
+    "ChapterContext",
+    "DeferredDomBatch",
+    "EMPTY_STYLESHEET",
+    "HEADING_TAGS",
+    "ORNAMENT_KEYWORDS",
+    "PROTECTED_CLASSES",
+    "PdfParseError",
+    "REFN_VERSION",
+    "StyleTraits",
+    "analyze_book",
+    "apply_book_passes",
+    "apply_image_loading",
+    "apply_ops",
+    "assign_epub_block_ids",
+    "assign_toc_target_ids",
+    "build_toc_normalizer_inputs",
+    "classify_ornament_image",
+    "clean_scene_break_contents",
+    "compact_empty_reader_pages_in_memory",
+    "decode_xhtml",
+    "detect_strict_scene_break",
+    "document_name",
+    "ensure_toc_normalizer_inputs",
+    "epub_image_html",
+    "escape_search_query",
+    "extract_footnote_html",
+    "filter_reader_spine",
+    "first_css_url",
+    "generate_toc",
+    "group_search_matches",
+    "html_has_narrative_besides_media",
+    "html_to_search_text",
+    "image_size_from_bytes",
+    "intercept_text_scene_breaks",
+    "is_collection",
+    "is_definition",
+    "lookup_note",
+    "nodes_in_document_order",
+    "norm_epub_path",
+    "normalize_headings",
+    "normalize_ruby",
+    "note_index",
+    "nuke_inline_toc",
+    "page_html_has_reader_content",
+    "parse_epub_toc",
+    "parse_pdf_document",
+    "pre_parse_clean",
+    "process_css_scene_breaks",
+    "process_image_scene_breaks",
+    "raw_chapter_worth_keeping",
+    "remap_note_pages",
+    "remap_page_index",
+    "replace_with_html",
+    "run_chapter_pipeline",
+    "safe_unwrap",
+    "search_pages_text",
+    "stamp_peek_toc_targets",
+    "wrap_local_ornament_images",
+]

@@ -351,14 +351,25 @@ export function highlightSearchTerm(query, matchCase = false, wholeWord = false)
     // 🌟 ONLY highlight if a specific snippet was clicked
     if (state.searchTargetSnippet) {
         let bestEl = null;
-        let maxScore = 0; // Score must be strictly greater than 0 to prevent random matching
+        let maxScore = -1;
         
-        // Fingerprint the snippet
-        const snippetWords = stripHTML(state.searchTargetSnippet)
-            .toLowerCase()
+        // Fingerprint the snippet (handles spaced Latin words, short words, and CJK text)
+        const snippetPlain = stripHTML(state.searchTargetSnippet)
+            .replace(/^\.{3}|\.{3}$/g, '')
+            .toLowerCase();
+        const rawTokens = snippetPlain
             .replace(/[^\p{L}\p{N}\s]/gu, ' ')
             .split(/\s+/)
-            .filter(w => w.length > 2);
+            .filter(Boolean);
+        const longWords = rawTokens.filter(w => w.length > 2);
+        const snippetWords = longWords.length > 0 ? longWords : rawTokens;
+        const snippetCompact = snippetPlain.replace(/[^\p{L}\p{N}]/gu, '');
+        const cjkBigrams = new Set();
+        if (/[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(snippetCompact)) {
+            for (let i = 0; i < snippetCompact.length - 1; i++) {
+                cjkBigrams.add(snippetCompact.slice(i, i + 2));
+            }
+        }
         
         textElements.forEach(el => {
             regex.lastIndex = 0;
@@ -370,6 +381,12 @@ export function highlightSearchTerm(query, matchCase = false, wholeWord = false)
                 snippetWords.forEach(w => {
                     if (sentenceText.includes(w)) score++;
                 });
+                if (cjkBigrams.size > 0) {
+                    const sentenceCompact = sentenceText.replace(/[^\p{L}\p{N}]/gu, '');
+                    cjkBigrams.forEach(bg => {
+                        if (sentenceCompact.includes(bg)) score++;
+                    });
+                }
                 
                 if (score > maxScore) {
                     maxScore = score;

@@ -2,6 +2,8 @@
   "about": "The Reader files FalcoType uses. FalcoType reaches this tree only through this list, and its test/bridge suite checks every entry. Paths are relative to dist/. Rename or move a listed file here in the same change.",
   "launcher": "main.py",
   "python_modules": {
+    "app_updater": "app/logic/app_updater.py",
+    "custom_fonts": "app/logic/custom_fonts.py",
     "downloader": "app/logic/downloader.py",
     "falcotype_protocol": "app/falco_api/falcotype_protocol.py",
     "language_packs": "app/logic/language_packs.py",
@@ -15,6 +17,7 @@
   },
   "js_modules": {
     "blending.js": "app/ui/js/modules/blending.js",
+    "custom-fonts.js": "app/ui/js/modules/custom-fonts.js",
     "downloader.js": "app/ui/js/modules/downloader.js",
     "language-packs.js": "app/ui/js/modules/language-packs.js"
   },

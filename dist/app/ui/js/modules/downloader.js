@@ -5,11 +5,88 @@ import { renderIcons, showToast } from './ui.js';
 const embeddedReader = typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('embedded') === '1';
 let modelManagementLocked = embeddedReader;
+let updatesDisabled = embeddedReader;
+let activeManagerTab = 'models';
+
+const UPDATE_ACTIVE_STATES = new Set(['checking', 'downloading', 'extracting', 'syncing', 'updating_deps']);
+let updatePollTimer = null;
+let updatePollErrors = 0;
+let latestUpdateStatus = null;
+let isCheckingUpdate = false;
+let lastUpdateStructureFingerprint = '';
+
+function openExternalUrl(url) {
+    if (!url) return;
+    const api = window.pywebview?.api;
+    if (api?.open_external) api.open_external(url);
+    else window.open(url, '_blank', 'noopener');
+}
+
+function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!n || n <= 0) return '';
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+    }[ch] || ch));
+}
+
+function syncUpdatesVisibility(disabled) {
+    updatesDisabled = Boolean(disabled || embeddedReader);
+    const modal = document.getElementById('modelManagerModal');
+    const updatesTabBtn = modal?.querySelector('[data-manager-tab="updates"]');
+    if (updatesTabBtn) updatesTabBtn.classList.toggle('hidden', updatesDisabled);
+    const menuLabel = document.getElementById('topbarResourcesLabel');
+    if (menuLabel) {
+        menuLabel.textContent = updatesDisabled ? 'Resources…' : 'Resources & Updates…';
+    }
+    if (updatesDisabled) {
+        document.getElementById('updatesTabDot')?.classList.add('hidden');
+        document.getElementById('topbarResourcesDot')?.classList.add('hidden');
+        if (activeManagerTab === 'updates') setManagerTab('models');
+    }
+}
+
+function hasAttentionUpdateResult(status) {
+    const res = status?.last_result;
+    if (!res) return false;
+    return Boolean(res.deps_pending || res.status === 'error' || res.status === 'deps_failed' || res.status === 'aborted');
+}
+
+function syncUpdateIndicators(status) {
+    const hasDot = Boolean(
+        !updatesDisabled &&
+        status &&
+        !status.disabled &&
+        (
+            status.notice ||
+            status.state === 'ready_to_restart' ||
+            UPDATE_ACTIVE_STATES.has(status.state) ||
+            hasAttentionUpdateResult(status)
+        )
+    );
+    document.getElementById('updatesTabDot')?.classList.toggle('hidden', !hasDot);
+    document.getElementById('topbarResourcesDot')?.classList.toggle('hidden', !hasDot);
+    if (typeof window !== 'undefined' && status) {
+        window.dispatchEvent(new CustomEvent('app-update-status', { detail: status }));
+    }
+}
 
 function applyModelPolicy(status) {
     const wasLocked = modelManagementLocked;
     modelManagementLocked = embeddedReader || status.submodule_mode === true ||
         status.models_read_only === true || status.downloads_allowed === false;
+    if (status.submodule_mode === true || embeddedReader) {
+        syncUpdatesVisibility(true);
+    }
     // The drawer's Manage button always opens the manager: a locked catalogue
     // is shown read-only there, and language packages are managed from it.
     for (const id of ['modelManagerBtn', 'setupBtn', 'engineMode']) {
@@ -212,14 +289,20 @@ export function wireEngineDownloadPopup() {
     document.getElementById("kokoroDownloadPopup")?.addEventListener("click", onPick);
 }
 
-// --- Model Management Modal ---
+// --- Resources Manager Modal (Voice Models / Languages / Updates) ---
 let modelManagerPollTimer = null;
+let restartClosePrepared = false;
+let isRequestingRestart = false;
+
+function isManagerOpen() {
+    const modal = document.getElementById('modelManagerModal');
+    return Boolean(modal && !modal.classList.contains('hidden'));
+}
 
 function startModelManagerPoll() {
     stopModelManagerPoll();
     modelManagerPollTimer = setInterval(async () => {
-        const modal = document.getElementById('modelManagerModal');
-        if (!modal || modal.classList.contains('hidden')) {
+        if (!isManagerOpen() || activeManagerTab !== 'models') {
             stopModelManagerPoll();
             return;
         }
@@ -234,19 +317,569 @@ function stopModelManagerPoll() {
     }
 }
 
-export async function openModelManagerModal() {
+function stopUpdatePoll() {
+    if (updatePollTimer) {
+        clearTimeout(updatePollTimer);
+        updatePollTimer = null;
+    }
+}
+
+function scheduleUpdatePoll(delayMs = 500) {
+    stopUpdatePoll();
+    updatePollTimer = setTimeout(async () => {
+        updatePollTimer = null;
+        const st = await refreshUpdatesPanel({ silentOnError: true });
+        if (!st) {
+            const wasActive = Boolean(latestUpdateStatus && (UPDATE_ACTIVE_STATES.has(latestUpdateStatus.state) || latestUpdateStatus.state === 'restarting'));
+            if (wasActive && updatePollErrors < 5) {
+                updatePollErrors += 1;
+                scheduleUpdatePoll(1000);
+            }
+            return;
+        }
+        updatePollErrors = 0;
+        if (st.disabled) return;
+        const busy = UPDATE_ACTIVE_STATES.has(st.state);
+        if (busy) {
+            scheduleUpdatePoll(450);
+        } else if (st.state === 'restarting') {
+            scheduleUpdatePoll(1000);
+        }
+    }, delayMs);
+}
+
+export function setManagerTab(requestedTab = 'models') {
+    const modal = document.getElementById('modelManagerModal');
+    if (!modal) return 'models';
+
+    let nextTab = typeof requestedTab === 'string' ? requestedTab : 'models';
+    const requestedBtn = modal.querySelector(`[data-manager-tab="${nextTab}"]`);
+    if (!requestedBtn || requestedBtn.classList.contains('hidden')) {
+        nextTab = 'models';
+    }
+    if (nextTab === 'updates' && updatesDisabled) {
+        nextTab = 'models';
+    }
+
+    activeManagerTab = nextTab;
+    modal.dataset.activeTab = nextTab;
+
+    modal.querySelectorAll('[data-manager-tab]').forEach((btn) => {
+        const on = btn.dataset.managerTab === nextTab;
+        btn.classList.toggle('is-on', on);
+        btn.setAttribute('aria-selected', String(on));
+    });
+
+    modal.querySelectorAll('[data-manager-panel]').forEach((panel) => {
+        panel.classList.toggle('hidden', panel.dataset.managerPanel !== nextTab);
+    });
+
+    modal.dispatchEvent(new CustomEvent('manager-tab-change', { detail: { tab: nextTab } }));
+
+    if (isManagerOpen()) {
+        if (nextTab === 'models') {
+            refreshModelManagerData();
+            startModelManagerPoll();
+        } else {
+            stopModelManagerPoll();
+        }
+        if (nextTab === 'updates') {
+            refreshUpdatesPanel();
+        }
+    }
+    return nextTab;
+}
+
+export async function openModelManagerModal(initialTab = 'models') {
     const modal = document.getElementById('modelManagerModal');
     if (!modal) return;
+    const requested = typeof initialTab === 'string' ? initialTab : 'models';
     modal.classList.remove('hidden');
+    if (latestUpdateStatus === null && !updatesDisabled && requested !== 'updates') {
+        await refreshUpdatesPanel();
+    }
+    setManagerTab(requested);
     renderIcons();
-    await refreshModelManagerData();
-    startModelManagerPoll();
 }
 
 export function closeModelManagerModal() {
     const modal = document.getElementById('modelManagerModal');
     if (modal) modal.classList.add('hidden');
     stopModelManagerPoll();
+    // Keep polling in the background while an update job is active or restarting so the topbar chip stays live.
+    if (!latestUpdateStatus || (!UPDATE_ACTIVE_STATES.has(latestUpdateStatus.state) && latestUpdateStatus.state !== 'restarting')) {
+        stopUpdatePoll();
+    }
+}
+
+export async function refreshUpdatesPanel({ silentOnError = false } = {}) {
+    if (updatesDisabled) return null;
+    try {
+        const status = await fetchJSON('/api/system/update/status');
+        latestUpdateStatus = status;
+        if (restartClosePrepared && status?.state !== 'restarting') {
+            restartClosePrepared = false;
+            window.__falcoCancelClose?.();
+        }
+        if (status?.disabled) {
+            syncUpdatesVisibility(true);
+            return status;
+        }
+        syncUpdatesVisibility(false);
+        syncUpdateIndicators(status);
+        renderUpdatesPanel(status);
+        if ((UPDATE_ACTIVE_STATES.has(status.state) || status.state === 'restarting') && !updatePollTimer) {
+            scheduleUpdatePoll(status.state === 'restarting' ? 1000 : 450);
+        }
+        return status;
+    } catch (e) {
+        if (e?.status === 403 || e?.status === 404) {
+            syncUpdatesVisibility(true);
+            return null;
+        }
+        if (!silentOnError) {
+            const panel = document.getElementById('managerPanelUpdates');
+            if (panel) {
+                panel.innerHTML = `<div class="updates-card"><p class="text-xs text-red-400">Could not load update status.</p></div>`;
+                lastUpdateStructureFingerprint = '';
+            }
+        }
+        return null;
+    }
+}
+
+function getUpdateStructureFingerprint(status) {
+    return JSON.stringify({
+        state: status.state || 'idle',
+        job: status.job || '',
+        error: status.error || '',
+        check_status: status.check_status || '',
+        check_error: status.check_error || '',
+        releases_url: status.releases_url || '',
+        deferred_apply: Boolean(status.deferred_apply),
+        disabled: Boolean(status.disabled),
+        dev_checkout: Boolean(status.dev_checkout),
+        installer_managed: Boolean(status.installer_managed),
+        git_managed: Boolean(status.git_managed),
+        update_mode: status.update_mode || '',
+        app_name: status.app_name || '',
+        current_version: status.current_version || '',
+        notice: status.notice || null,
+        last_result: status.last_result || null,
+        isCheckingUpdate,
+    });
+}
+
+function renderUpdatesPanel(status) {
+    const panel = document.getElementById('managerPanelUpdates');
+    if (!panel || !status) return;
+
+    const st = status.state || 'idle';
+    const job = status.job || '';
+    const pct = Math.max(0, Math.min(100, Number(status.progress || 0)));
+    const anyBusy = UPDATE_ACTIVE_STATES.has(st) || st === 'restarting';
+    const appBusy = anyBusy && job === 'app';
+    const depsBusy = anyBusy && job === 'deps';
+
+    const structureFingerprint = getUpdateStructureFingerprint(status);
+    if (structureFingerprint === lastUpdateStructureFingerprint && panel.childElementCount > 0) {
+        // Only progress/stage changed while staying in the same active state: update in-place without wiping DOM/focus.
+        if (appBusy) {
+            const badge = panel.querySelector('[data-updates-app-badge]');
+            if (badge) badge.textContent = st === 'restarting' ? 'Restarting…' : `Updating ${pct}%`;
+            const desc = panel.querySelector('[data-updates-app-desc]');
+            if (desc) desc.textContent = status.stage || 'Updating application...';
+            const fill = panel.querySelector('[data-updates-app-fill]');
+            if (fill) fill.style.width = `${pct}%`;
+            const btnLabel = panel.querySelector('[data-updates-app-btn-label]');
+            if (btnLabel) btnLabel.textContent = st === 'restarting' ? 'Restarting…' : `Updating (${pct}%)…`;
+        } else if (depsBusy) {
+            const badge = panel.querySelector('[data-updates-deps-badge]');
+            if (badge) badge.textContent = st === 'restarting' ? 'Restarting…' : `Updating ${pct}%`;
+            const desc = panel.querySelector('[data-updates-deps-desc]');
+            if (desc) desc.textContent = status.stage || 'Upgrading Python dependencies...';
+            const fill = panel.querySelector('[data-updates-deps-fill]');
+            if (fill) fill.style.width = `${pct}%`;
+        }
+        return;
+    }
+    lastUpdateStructureFingerprint = structureFingerprint;
+
+    const notice = status.notice || null;
+    const appReady = st === 'ready_to_restart' && job === 'app';
+    const depsReady = st === 'ready_to_restart' && job === 'deps';
+    const appError = st === 'error' && job === 'app';
+    const depsError = st === 'error' && job === 'deps';
+    const deferred = Boolean(status.deferred_apply);
+
+    const releaseUrl = notice?.url || status.releases_url || '';
+    const appName = status.app_name || 'App';
+    const currentVer = status.current_version || '';
+    const installerManaged = Boolean(status.installer_managed);
+    const gitManaged = Boolean(status.git_managed);
+
+    // --- App Update Card status badge & copy ---
+    let appBadgeHtml = `<span class="updates-badge updates-badge-muted" data-updates-app-badge>Current ${escapeHtml(currentVer)}</span>`;
+    let appSummary = 'Check GitHub Releases for newer versions, or open the release page directly.';
+    let appNote = '';
+
+    if (appBusy) {
+        appBadgeHtml = `<span class="updates-badge updates-badge-blue" data-updates-app-badge>${st === 'restarting' ? 'Restarting…' : `Updating ${pct}%`}</span>`;
+        appSummary = status.stage || 'Updating application...';
+    } else if (appReady) {
+        appBadgeHtml = `<span class="updates-badge updates-badge-green" data-updates-app-badge>Restart Required</span>`;
+        appSummary = status.stage || 'Update ready. Restart to finish.';
+    } else if (appError) {
+        appBadgeHtml = `<span class="updates-badge updates-badge-red" data-updates-app-badge>Update Failed</span>`;
+        appSummary = 'The in-app update did not finish. You can retry or download from the Release Page.';
+    } else if (notice) {
+        appBadgeHtml = `<span class="updates-badge updates-badge-amber" data-updates-app-badge>${escapeHtml(notice.version)} Available</span>`;
+        const sizeStr = formatBytes(notice.zip_size);
+        appSummary = !installerManaged && !gitManaged && notice.zip_name
+            ? `${currentVer} → ${notice.version} · ${notice.zip_name}${sizeStr ? ` (${sizeStr})` : ''}`
+            : `${currentVer} → ${notice.version} is available on GitHub${gitManaged ? ' (Git checkout)' : ''}.`;
+        if (installerManaged) {
+            appNote = 'Installed via Windows installer (.exe). Download and run the latest installer from the Release Page to update — your .venv, models, and settings are preserved.';
+        } else if (gitManaged) {
+            appNote = 'Git repository detected — updates via git command (pinned to the release commit, fast-forward only) and upgrades dependencies on Restart. Settings, models, and .venv are preserved.';
+        } else if (!notice.can_auto_update) {
+            appNote = 'No .zip package is attached to this release. Download from the Release Page instead.';
+        } else if (deferred) {
+            appNote = 'Downloads now; files and dependencies apply when you click Restart. Settings, models, and .venv are preserved.';
+        } else {
+            appNote = 'Downloads and updates code & dependencies in place. Settings, models, and .venv are preserved.';
+        }
+    } else if (status.check_status === 'up_to_date') {
+        appBadgeHtml = `<span class="updates-badge updates-badge-green" data-updates-app-badge>Up to Date</span>`;
+        appSummary = `${appName} ${currentVer} is the latest release.`;
+    } else if (status.check_status === 'rate_limited') {
+        appBadgeHtml = `<span class="updates-badge updates-badge-amber" data-updates-app-badge>Rate Limited</span>`;
+        appSummary = status.check_error || 'GitHub API rate limit reached. Try again later or open the Release Page.';
+    } else if (status.check_status === 'not_found') {
+        appBadgeHtml = `<span class="updates-badge updates-badge-muted" data-updates-app-badge>No Releases</span>`;
+        appSummary = status.check_error || 'No releases published yet on GitHub.';
+    } else if (status.check_status === 'offline') {
+        appBadgeHtml = `<span class="updates-badge updates-badge-muted" data-updates-app-badge>Offline</span>`;
+        appSummary = 'Could not reach GitHub Releases. Check your connection or open the Release Page.';
+    }
+
+    const canStartAppUpdate = Boolean(notice && (gitManaged || notice.can_auto_update) && !installerManaged && !anyBusy && !depsReady);
+    let appPrimaryBtnHtml = '';
+    if (appReady) {
+        appPrimaryBtnHtml = `
+            <button type="button" class="updates-btn updates-btn-success" data-update-action="restart">
+                <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
+                <span>${deferred ? 'Restart & Finish Update' : 'Restart Now'}</span>
+            </button>
+        `;
+    } else if (appBusy) {
+        appPrimaryBtnHtml = `
+            <button type="button" class="updates-btn updates-btn-primary" disabled>
+                <i data-lucide="loader-2" class="w-3.5 h-3.5 animate-spin"></i>
+                <span data-updates-app-btn-label>${st === 'restarting' ? 'Restarting…' : `Updating (${pct}%)…`}</span>
+            </button>
+        `;
+    } else if (notice && installerManaged && releaseUrl) {
+        appPrimaryBtnHtml = `
+            <button type="button" class="updates-btn updates-btn-primary" data-update-action="release" data-release-url="${escapeHtml(releaseUrl)}">
+                <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
+                <span>Download Installer (.exe)</span>
+            </button>
+        `;
+    } else if (notice && gitManaged) {
+        appPrimaryBtnHtml = `
+            <button type="button" class="updates-btn updates-btn-primary" data-update-action="start-app" ${canStartAppUpdate ? '' : 'disabled'}>
+                <i data-lucide="git-branch" class="w-3.5 h-3.5"></i>
+                <span>${appError ? 'Retry Git Update' : 'Update via Git'}</span>
+            </button>
+        `;
+    } else if (notice && notice.can_auto_update && !installerManaged) {
+        appPrimaryBtnHtml = `
+            <button type="button" class="updates-btn updates-btn-primary" data-update-action="start-app" ${canStartAppUpdate ? '' : 'disabled'}>
+                <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                <span>${appError ? 'Retry Update' : 'Update in App'}</span>
+            </button>
+        `;
+    }
+
+    // --- Dependencies Card status badge & copy ---
+    let depsBadgeHtml = `<span class="updates-badge updates-badge-muted" data-updates-deps-badge>uv</span>`;
+    let depsSummary = deferred
+        ? 'Upgrade Python packages in .venv from requirements.txt via uv. Checks uv now, then upgrades packages and relaunches on Restart.'
+        : 'Upgrade Python packages in .venv from requirements.txt via uv without reinstalling the app.';
+
+    if (depsBusy) {
+        depsBadgeHtml = `<span class="updates-badge updates-badge-blue" data-updates-deps-badge>${st === 'restarting' ? 'Restarting…' : `Updating ${pct}%`}</span>`;
+        depsSummary = status.stage || 'Upgrading Python dependencies...';
+    } else if (depsReady) {
+        depsBadgeHtml = `<span class="updates-badge updates-badge-green" data-updates-deps-badge>Restart Required</span>`;
+        depsSummary = status.stage || 'Dependencies ready. Restart to finish.';
+    } else if (depsError) {
+        depsBadgeHtml = `<span class="updates-badge updates-badge-red" data-updates-deps-badge>Failed</span>`;
+        depsSummary = 'Dependency upgrade did not finish. See error details below.';
+    }
+
+    const canStartDeps = Boolean(!anyBusy && !appReady);
+    let depsActionBtnHtml = '';
+    if (depsReady) {
+        depsActionBtnHtml = `
+            <button type="button" class="updates-btn updates-btn-success" data-update-action="restart">
+                <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
+                <span>${deferred ? 'Restart & Update' : 'Restart Now'}</span>
+            </button>
+        `;
+    } else if (depsBusy) {
+        depsActionBtnHtml = `
+            <button type="button" class="updates-btn updates-btn-secondary" disabled>
+                <i data-lucide="loader-2" class="w-3.5 h-3.5 animate-spin"></i>
+                <span>${st === 'restarting' ? 'Restarting…' : 'Updating…'}</span>
+            </button>
+        `;
+    } else {
+        depsActionBtnHtml = `
+            <button type="button" class="updates-btn updates-btn-secondary" data-update-action="start-deps" ${canStartDeps ? '' : 'disabled'}>
+                <i data-lucide="package-check" class="w-3.5 h-3.5"></i>
+                <span>${depsError ? 'Retry Dependencies' : 'Update Dependencies'}</span>
+            </button>
+        `;
+    }
+
+    let lastResultCardHtml = '';
+    const lastResult = status.last_result || null;
+    if (lastResult && typeof lastResult === 'object') {
+        const resStatus = lastResult.status || '';
+        const isDepsPending = Boolean(lastResult.deps_pending || resStatus === 'deps_failed');
+        const isOk = resStatus === 'ok' && !isDepsPending;
+        let resBadgeClass = 'updates-badge-red';
+        let resBadgeLabel = 'Update Not Applied';
+        if (isOk) {
+            resBadgeClass = 'updates-badge-green';
+            resBadgeLabel = 'Updated';
+        } else if (isDepsPending) {
+            resBadgeClass = 'updates-badge-amber';
+            resBadgeLabel = 'Dependencies Pending';
+        } else if (lastResult.rolled_back) {
+            resBadgeClass = 'updates-badge-red';
+            resBadgeLabel = 'Update Rolled Back';
+        }
+        const resMsg = lastResult.message || (isOk ? 'Update completed successfully.' : 'Previous update did not complete.');
+        const retryDepsBtn = isDepsPending
+            ? `
+                <button type="button" class="updates-btn updates-btn-primary" data-update-action="start-deps" ${canStartDeps ? '' : 'disabled'}>
+                    <i data-lucide="package-check" class="w-3.5 h-3.5"></i>
+                    <span>Retry Dependencies</span>
+                </button>
+            `
+            : '';
+        lastResultCardHtml = `
+            <div class="updates-card ${isOk ? '' : 'updates-card-highlight'}">
+                <div class="updates-card-head">
+                    <div class="updates-card-title-row">
+                        <span class="updates-card-title">Last Update Result</span>
+                        <span class="updates-badge ${resBadgeClass}">${escapeHtml(resBadgeLabel)}</span>
+                    </div>
+                    <div class="updates-card-tools">
+                        ${retryDepsBtn}
+                        <button type="button" class="updates-btn updates-btn-ghost" data-update-action="dismiss-result">
+                            <span>Dismiss</span>
+                        </button>
+                    </div>
+                </div>
+                <p class="updates-card-desc">${escapeHtml(resMsg)}</p>
+                ${!isOk && lastResult.error ? `<pre class="updates-error-box">${escapeHtml(lastResult.error)}</pre>` : ''}
+            </div>
+        `;
+    }
+
+    panel.innerHTML = `
+        ${lastResultCardHtml}
+        <div class="updates-card ${notice || appReady ? 'updates-card-highlight' : ''}">
+            <div class="updates-card-head">
+                <div class="updates-card-title-row">
+                    <span class="updates-card-title">${escapeHtml(appName)}</span>
+                    <span class="updates-ver-tag">${escapeHtml(currentVer)}</span>
+                    ${appBadgeHtml}
+                </div>
+                <div class="updates-card-tools">
+                    ${releaseUrl ? `
+                        <button type="button" class="updates-btn updates-btn-ghost" data-update-action="release" data-release-url="${escapeHtml(releaseUrl)}" title="Open GitHub Releases page">
+                            <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
+                            <span>Release Page</span>
+                        </button>
+                    ` : ''}
+                    <button type="button" class="updates-btn updates-btn-secondary" data-update-action="check" ${anyBusy || appReady || isCheckingUpdate ? 'disabled' : ''}>
+                        <i data-lucide="${isCheckingUpdate ? 'loader-2' : 'refresh-cw'}" class="w-3.5 h-3.5 ${isCheckingUpdate ? 'animate-spin' : ''}"></i>
+                        <span>${isCheckingUpdate ? 'Checking…' : 'Check for Updates'}</span>
+                    </button>
+                </div>
+            </div>
+            <p class="updates-card-desc" data-updates-app-desc>${escapeHtml(appSummary)}</p>
+            ${appNote ? `<p class="updates-card-note">${escapeHtml(appNote)}</p>` : ''}
+            ${appBusy || appReady ? `
+                <div class="updates-progress-track">
+                    <div class="updates-progress-fill" data-updates-app-fill style="width: ${appReady ? 100 : pct}%"></div>
+                </div>
+            ` : ''}
+            ${appError && status.error ? `<pre class="updates-error-box">${escapeHtml(status.error)}</pre>` : ''}
+            ${appPrimaryBtnHtml ? `<div class="updates-card-footer">${appPrimaryBtnHtml}</div>` : ''}
+        </div>
+
+        <div class="updates-card ${depsReady ? 'updates-card-highlight' : ''}">
+            <div class="updates-card-head">
+                <div class="updates-card-title-row">
+                    <span class="updates-card-title">Python Dependencies</span>
+                    ${depsBadgeHtml}
+                </div>
+                <div class="updates-card-tools">
+                    ${depsActionBtnHtml}
+                </div>
+            </div>
+            <p class="updates-card-desc" data-updates-deps-desc>${escapeHtml(depsSummary)}</p>
+            ${depsBusy || depsReady ? `
+                <div class="updates-progress-track">
+                    <div class="updates-progress-fill" data-updates-deps-fill style="width: ${depsReady ? 100 : pct}%"></div>
+                </div>
+            ` : ''}
+            ${depsError && status.error ? `<pre class="updates-error-box">${escapeHtml(status.error)}</pre>` : ''}
+        </div>
+    `;
+
+    renderIcons();
+    wireUpdatesPanelActions(panel);
+}
+
+function wireUpdatesPanelActions(panel) {
+    panel.querySelectorAll('[data-update-action]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+            const action = btn.dataset.updateAction;
+            if (action === 'release') {
+                openExternalUrl(btn.dataset.releaseUrl);
+                return;
+            }
+            if (action === 'check') {
+                if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                    showToast('No internet connection. Please check your network.');
+                    return;
+                }
+                isCheckingUpdate = true;
+                lastUpdateStructureFingerprint = '';
+                renderUpdatesPanel(latestUpdateStatus || {});
+                try {
+                    const next = await fetchJSON('/api/system/update/check', { method: 'POST' });
+                    latestUpdateStatus = next;
+                    syncUpdateIndicators(next);
+                } catch (err) {
+                    showToast(err.message || 'Could not check for updates.');
+                } finally {
+                    isCheckingUpdate = false;
+                    lastUpdateStructureFingerprint = '';
+                    if (latestUpdateStatus) renderUpdatesPanel(latestUpdateStatus);
+                }
+                return;
+            }
+            if (action === 'start-app') {
+                if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                    showToast('No internet connection. Please check your network.');
+                    return;
+                }
+                try {
+                    const next = await fetchJSON('/api/system/update/start', { method: 'POST' });
+                    latestUpdateStatus = next;
+                    lastUpdateStructureFingerprint = '';
+                    updatePollErrors = 0;
+                    syncUpdateIndicators(next);
+                    renderUpdatesPanel(next);
+                    scheduleUpdatePoll(450);
+                } catch (err) {
+                    showToast(err.message || 'Could not start update.');
+                    await refreshUpdatesPanel();
+                }
+                return;
+            }
+            if (action === 'start-deps') {
+                if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                    showToast('No internet connection. Please check your network.');
+                    return;
+                }
+                try {
+                    const next = await fetchJSON('/api/system/update/deps', { method: 'POST' });
+                    latestUpdateStatus = next;
+                    lastUpdateStructureFingerprint = '';
+                    updatePollErrors = 0;
+                    syncUpdateIndicators(next);
+                    renderUpdatesPanel(next);
+                    scheduleUpdatePoll(450);
+                } catch (err) {
+                    showToast(err.message || 'Could not start dependency update.');
+                    await refreshUpdatesPanel();
+                }
+                return;
+            }
+            if (action === 'dismiss-result') {
+                try {
+                    const next = await fetchJSON('/api/system/update/dismiss-result', { method: 'POST' });
+                    latestUpdateStatus = next;
+                    lastUpdateStructureFingerprint = '';
+                    syncUpdateIndicators(next);
+                    renderUpdatesPanel(next);
+                } catch (err) {
+                    showToast(err.message || 'Could not dismiss update notice.');
+                }
+                return;
+            }
+            if (action === 'restart') {
+                if (isRequestingRestart) return;
+                isRequestingRestart = true;
+                btn.disabled = true;
+                const api = window.pywebview?.api;
+                let preparedClose = false;
+                try {
+                    if (api?.close && typeof window.__falcoPrepareClose === 'function') {
+                        const saved = await window.__falcoPrepareClose();
+                        if (!saved) {
+                            showToast('Could not save pending settings; restart cancelled.');
+                            return;
+                        }
+                        preparedClose = true;
+                        restartClosePrepared = true;
+                    }
+                    const next = await fetchJSON('/api/system/update/restart', { method: 'POST' });
+                    latestUpdateStatus = next;
+                    lastUpdateStructureFingerprint = '';
+                    syncUpdateIndicators(next);
+                    renderUpdatesPanel(next);
+                    scheduleUpdatePoll(1000);
+                    if (api?.close) {
+                        setTimeout(() => {
+                            Promise.resolve()
+                                .then(() => api.close())
+                                .catch(() => {
+                                    if (restartClosePrepared) {
+                                        restartClosePrepared = false;
+                                        window.__falcoCancelClose?.();
+                                    }
+                                    showToast('Could not close window automatically. Close the app manually to finish applying.');
+                                });
+                        }, 150);
+                    } else {
+                        showToast('Update scheduled. Close the app window/process now to finish applying.');
+                    }
+                } catch (err) {
+                    if (preparedClose) {
+                        restartClosePrepared = false;
+                        window.__falcoCancelClose?.();
+                    }
+                    showToast(err.message || 'Could not restart.');
+                    await refreshUpdatesPanel();
+                } finally {
+                    isRequestingRestart = false;
+                    if (btn.isConnected && latestUpdateStatus?.state !== 'restarting') {
+                        btn.disabled = false;
+                    }
+                }
+            }
+        });
+    });
 }
 
 export async function refreshModelManagerData() {
@@ -622,15 +1255,22 @@ export function wireModelManagerModal() {
     const setupBtn = document.getElementById('setupBtn');
 
     if (closeBtn) closeBtn.addEventListener('click', closeModelManagerModal);
-    if (triggerBtn) triggerBtn.addEventListener('click', () => openModelManagerModal());
-    if (drawerBtn) drawerBtn.addEventListener('click', () => openModelManagerModal());
-    if (setupBtn) setupBtn.addEventListener('click', () => openModelManagerModal());
+    if (triggerBtn) triggerBtn.addEventListener('click', () => openModelManagerModal('models'));
+    if (drawerBtn) drawerBtn.addEventListener('click', () => openModelManagerModal('models'));
+    if (setupBtn) setupBtn.addEventListener('click', () => openModelManagerModal('models'));
 
     if (modal) {
+        modal.querySelectorAll('[data-manager-tab]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                setManagerTab(btn.dataset.managerTab);
+            });
+        });
         modal.addEventListener('click', (e) => {
             if (e.target === modal) closeModelManagerModal();
         });
     }
+
+    syncUpdatesVisibility(updatesDisabled);
 }
 
 export function initDownloader() {

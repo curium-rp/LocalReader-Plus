@@ -25,6 +25,8 @@ import {
   processPdfBlob,
   getSentencesForPage,
   updateActiveTOC,
+  scrollToCharOffsetInView,
+  flushReadingProgress,
 } from "./modules/library.js";
 import {
   loadVoices,
@@ -44,7 +46,12 @@ import { initTimer } from "./modules/timer.js";
 import { initWakeLock } from "./modules/wakelock.js";
 import { initThemeSystem } from "./modules/themes.js";
 import { initTopBar } from "./modules/topbar.js";
-import { initProgress, jumpToDisplayedPage, updateProgressDisplay } from "./modules/progress.js";
+import {
+  initProgress,
+  getDisplayedPageTarget,
+  updateProgressDisplay,
+  flushReadingProgressBeacon,
+} from "./modules/progress.js";
 import { initResizeBorders } from "./modules/resize.js";
 import { initTypography, getRenderState, applyReaderTypography } from "./modules/typography.js";
 import { initLayoutHooks } from "./modules/reader-layout.js";
@@ -58,7 +65,15 @@ import {
   getPrevSpreadPageIndex,
 } from "./modules/horizontal.js";
 import { initShortcuts } from "./shortcuts.js";
-import { initFocusTracking, keepInFocus, checkFocusAfterUserMove } from "./modules/library.js";
+import {
+  initFocusTracking,
+  checkFocusAfterUserMove,
+  beginCameraJump,
+  getRenderSeq,
+  scheduleCameraLog,
+  flushCameraLog,
+  flushCameraLogBeacon,
+} from "./modules/camera.js";
 import { initSearch, closeSearchMode, handleSearchPopupKeys } from "./search.js";
 import { initVoiceBlending } from "./modules/blending.js";
 import { initFalcoTypeBridge } from "./falco_api/falcotype-bridge.js";
@@ -233,26 +248,6 @@ async function init() {
 
 document.addEventListener("DOMContentLoaded", () => {
   init();
-  
-  const scrollContainer = document.querySelector(".content-area");
-  if (scrollContainer) {
-    scrollContainer.addEventListener('load', (e) => {
-      if (e.target && e.target.tagName === 'IMG') {
-        const activeEl = document.querySelector('.active-sentence');
-        if (activeEl && state.autoScrollEnabled) {
-          requestAnimationFrame(() => {
-            if (revealInSpread(activeEl)) {
-              if (typeof updateActiveTOC === "function") updateActiveTOC();
-              return;
-            }
-            // Layout just shifted under the reader: correct instantly, and only if needed.
-            keepInFocus(activeEl, { behavior: "auto" });
-            if (typeof updateActiveTOC === 'function') updateActiveTOC();
-          });
-        }
-      }
-    }, true);
-  }
 });
 
 document.addEventListener("dblclick", (e) => {
@@ -399,12 +394,13 @@ document.getElementById("playbarRestoreBtn").onclick = () => {
 
 // --- THE UNIFIED BACK TO READING ENGINE ---
 const performSafeJump = async () => {
-    window.isJumpingCamera = true; // Lock the mouse tracker globally
+    const jumpLock = beginCameraJump();
 
     state.viewPageIndex = state.readingPageIndex;
     state.autoScrollEnabled = true;
 
     syncBackToReadingButton();
+    scheduleCameraLog({ immediate: true });
 
     // Notice we do NOT change playerHideMode. If it is hidden, it stays hidden!
     await renderPage();
@@ -414,8 +410,8 @@ const performSafeJump = async () => {
         if (activeEl) revealInSpread(activeEl);
     }
 
-    // Release the mouse tracker lock 500ms after the jump finishes
-    setTimeout(() => { window.isJumpingCamera = false; }, 500);
+    // Release the camera-jump lock 500ms after the jump finishes (sequence-guarded)
+    jumpLock.release(500);
 };
 
 // Wire both buttons to the exact same safe jump logic
@@ -485,7 +481,7 @@ document.getElementById("prevPage").onclick = async () => {
     state.viewPageIndex = prevIdx;
     state.autoScrollEnabled = (state.viewPageIndex === state.readingPageIndex);
     await renderPage();
-    saveProgress(true);
+    scheduleCameraLog();
   }
 };
 document.getElementById("nextPage").onclick = async () => {
@@ -494,7 +490,7 @@ document.getElementById("nextPage").onclick = async () => {
     state.viewPageIndex = nextIdx;
     state.autoScrollEnabled = (state.viewPageIndex === state.readingPageIndex);
     await renderPage();
-    saveProgress(true);
+    scheduleCameraLog();
   }
 };
 
@@ -505,7 +501,7 @@ setHorizontalPageTurn(async (dir) => {
       state.viewPageIndex = prevIdx;
       state.autoScrollEnabled = (state.viewPageIndex === state.readingPageIndex);
       await renderPage();
-      saveProgress(true);
+      scheduleCameraLog();
       return true;
     }
     return false;
@@ -515,7 +511,7 @@ setHorizontalPageTurn(async (dir) => {
     state.viewPageIndex = nextIdx;
     state.autoScrollEnabled = (state.viewPageIndex === state.readingPageIndex);
     await renderPage();
-    saveProgress(true);
+    scheduleCameraLog();
     return true;
   }
   return false;
@@ -523,10 +519,15 @@ setHorizontalPageTurn(async (dir) => {
 document.getElementById("pageInput").onchange = async (e) => {
   const v = parseInt(e.target.value, 10);
   if (!Number.isFinite(v)) return;
-  if (jumpToDisplayedPage(v)) {
-    state.autoScrollEnabled = (state.viewPageIndex === state.readingPageIndex);
+  const target = getDisplayedPageTarget(v);
+  if (target) {
+    state.viewPageIndex = target.pageIndex;
+    state.autoScrollEnabled = (state.viewPageIndex === state.readingPageIndex && target.charOffsetInPage === 0);
     await renderPage();
-    saveProgress(true);
+    if (target.charOffsetInPage > 0) {
+      scrollToCharOffsetInView(target.pageIndex, target.charOffsetInPage, target.pageChars);
+    }
+    scheduleCameraLog();
   } else {
     updateProgressDisplay();
   }
@@ -589,6 +590,7 @@ if (appScroller) {
         await renderPage();
         readerScrollMetrics().scroller.scrollTop = 0;
         checkFocusAfterUserMove();
+        scheduleCameraLog();
         setTimeout(() => { isAutoFlipping = false; }, 700);
       } else if (e.deltaY < 0 && metrics.top && state.viewPageIndex > 0) {
         isAutoFlipping = true;
@@ -597,6 +599,7 @@ if (appScroller) {
         const after = readerScrollMetrics();
         after.scroller.scrollTop = after.scroller.scrollHeight;
         checkFocusAfterUserMove();
+        scheduleCameraLog();
         setTimeout(() => { isAutoFlipping = false; }, 700);
       }
     },
@@ -612,11 +615,15 @@ window.__lrOnNativeEpubDrop = async function(book, request = beginBookOpen()) {
     if (dropOverlay) dropOverlay.classList.add("hidden");
     if (typeof window.closeFilesUI === "function") window.closeFilesUI();
     if (typeof closeAllDrawers === "function") closeAllDrawers();
-    if (typeof stopPlayback === "function") stopPlayback();
+    if (state.isPlaying || state.currentAudioSource || isSyncActive()) {
+      stopPlayback({ save: false });
+    }
+    if (state.currentDoc) {
+      await Promise.all([flushCameraLog(), flushReadingProgress()]);
+    }
 
     showToast("Opening " + (book.title || book.fileName || "book") + "...", "info", 1200);
     await loadLibrary();
-    document.dispatchEvent(new CustomEvent("lr-library-change"));
     if (await selectDocument(book, request) === false) return;
     showToast("Book opened", "success", 1200);
   } catch (err) {
@@ -632,7 +639,12 @@ window.__lrOnNativePdfDrop = async function(filePath) {
     if (dropOverlay) dropOverlay.classList.add("hidden");
     if (typeof window.closeFilesUI === "function") window.closeFilesUI();
     if (typeof closeAllDrawers === "function") closeAllDrawers();
-    if (typeof stopPlayback === "function") stopPlayback();
+    if (state.isPlaying || state.currentAudioSource || isSyncActive()) {
+      stopPlayback({ save: false });
+    }
+    if (state.currentDoc) {
+      await Promise.all([flushCameraLog(), flushReadingProgress()]);
+    }
 
     const fileName = filePath.split(/[/\\]/).pop();
     showToast("Loading " + fileName + "...", "info", 1200);
@@ -1213,12 +1225,17 @@ document.getElementById("libraryPanel").addEventListener("click", async (e) => {
   }
 });
 
-window.selectDocById = async (id) => {
-  const request = beginBookOpen();
-  if (state.isPlaying) stopPlayback();
+window.selectDocById = async (id, request = beginBookOpen()) => {
+  if (state.isPlaying || state.currentAudioSource || isSyncActive()) {
+    stopPlayback({ save: false });
+  }
+  if (state.currentDoc) {
+    await Promise.all([flushCameraLog(), flushReadingProgress()]);
+  }
   const items = await fetchJSON(`/api/library`);
   const item = items.find((i) => i.id === id);
-  if (item) selectDocument(item, request);
+  if (item) return selectDocument(item, request);
+  return false;
 };
 
 ["Comma", "Period", "Spam", "Question", "Exclamation", "Colon", "Semicolon"].forEach(
@@ -1356,7 +1373,7 @@ function safeJumpToSentence(index) {
     state.autoScrollEnabled = true;
     const wasPlaying = state.isPlaying;
     if (wasPlaying) {
-        stopPlayback();
+        stopPlayback({ save: false });
         // Restore playing state flag so the next sentence handles autoplay instantly
         state.isPlaying = true; 
     }
@@ -1375,13 +1392,14 @@ window.addEventListener("jump-to-sentence", (e) => {
     }
     // 3. Engage the lock and perform the jump
     isJumpingLock = true;
+    const seq = getRenderSeq();
     if (typeof e.detail === "object") {
         selectSyncPosition(e.detail.page_index, e.detail.sentence_index).catch(error => showToast(error.message));
     } else safeJumpToSentence(e.detail);
     
     // 🌟 FIX: Sync the TOC indicator with the new CSS image size layout shift!
     setTimeout(() => {
-        if (typeof updateActiveTOC === 'function') updateActiveTOC();
+        if (getRenderSeq() === seq && typeof updateActiveTOC === 'function') updateActiveTOC();
     }, 400); // Wait for the 0.4s CSS transition to finish expanding the image
     
     // 4. Release the lock after 300ms (enough time to eat browser event bubbling)
@@ -1545,38 +1563,47 @@ function updateSentenceBrightness() {
   if (typeof renderIcons === "function") renderIcons();
 }
 
-// --- Reading Progress Session Buffer Flush on Unload/Exit ---
-function flushProgressOnExit() {
-  if (!state.currentDoc || state.placeDoc !== state.currentDoc) return;
-  if (syncState.managed && syncState.book !== "ready") return;
-  const currentEl = state.sentenceElements ? state.sentenceElements[state.currentSentenceIndex] : null;
-  let sentenceIdString = null;
-  if (currentEl) {
-    sentenceIdString = currentEl.dataset?.sentenceId || currentEl.getAttribute('id') || currentEl.closest('[id^="s_"]')?.getAttribute('id') || currentEl.id || null;
-  }
-  const payload = {
-    currentPage: state.readingPageIndex || 0,
-    lastSentenceId: sentenceIdString || state.currentDoc.lastSentenceId || null,
-    lastSentenceIndex: typeof state.currentSentenceIndex === "number" ? state.currentSentenceIndex : 0,
-    lastAccessed: Date.now(),
-    current_page: state.currentDoc.current_page || 1,
-    total_pages: state.currentDoc.total_pages || 1,
-    progress_percent: state.currentDoc.progress_percent || 0,
-  };
-  const body = JSON.stringify(payload);
-  const url = `/api/library/progress/${state.currentDoc.id}?flush=true`;
-  if (navigator.sendBeacon) {
-    const blob = new Blob([body], { type: "application/json" });
-    navigator.sendBeacon(url, blob);
-  } else {
-    fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body,
-      keepalive: true,
-    }).catch(() => {});
-  }
-}
+// --- Reading Progress & Camera Session Flush Watchdog (Close / Unload / Hide) ---
+const flushSessionBeacons = () => {
+  flushReadingProgressBeacon();
+  flushCameraLogBeacon();
+};
 
-window.addEventListener("beforeunload", flushProgressOnExit);
-window.addEventListener("pagehide", flushProgressOnExit);
+// Synchronous beacon trigger for OS-level close (pywebview on_closing / beforeunload / pagehide).
+window.__lrFlushSyncBeacons = () => {
+  flushSessionBeacons();
+  return true;
+};
+
+// Async graceful flush for custom titlebar Close button (stops playback cleanly & awaits commits).
+window.__lrFlushBeforeClose = async () => {
+  try {
+    if (state.isPlaying || state.currentAudioSource || isSyncActive()) {
+      stopPlayback({ save: false });
+    }
+  } catch (_) {}
+  await Promise.allSettled([
+    flushReadingProgress(),
+    flushCameraLog(),
+  ]);
+  return true;
+};
+
+// Triggered by OS-level close (Alt+F4 / taskbar / native frame X): awaits actual HTTP 200
+// SQLite commits while WebView2 stays alive, then signals Python to destroy the window.
+window.__lrFlushAndClose = () => {
+  Promise.resolve(window.__lrFlushBeforeClose())
+    .catch(() => {})
+    .finally(() => {
+      try {
+        window.pywebview?.api?.close?.();
+      } catch (_) {}
+    });
+  return true;
+};
+
+window.addEventListener("beforeunload", flushSessionBeacons);
+window.addEventListener("pagehide", flushSessionBeacons);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") flushSessionBeacons();
+});

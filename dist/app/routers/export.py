@@ -78,7 +78,9 @@ def find_export_elements(tree):
             is_scene = tag == "s"
             is_img = tag == "img" and not _find_parent(child, ("p", *EXPORT_HEADING_TAGS))
 
-            if is_reader or is_head or is_scene or is_img:
+            if is_reader and tag != "s" and child.css_first("s") is not None:
+                visit(child)
+            elif is_reader or is_head or is_scene or is_img:
                 ordered.append(child)
             else:
                 visit(child)
@@ -105,10 +107,17 @@ def extract_export_text(element) -> str:
             elif tag in SKIP_SPEECH_TAGS:
                 pass
             elif tag == "a":
-                epub_type = str(_attr(child, "epub:type")).lower()
+                epub_type = set(str(_attr(child, "epub:type")).lower().split())
+                roles = set(str(_attr(child, "role")).lower().split())
                 classes = {c.lower() for c in str(_attr(child, "class")).split()}
                 href = str(_attr(child, "href"))
-                if not ("noteref" in epub_type or "epub-noteref" in classes or href.startswith("#R_")):
+                is_skip_link = (
+                    bool(epub_type & {"noteref", "backlink"})
+                    or bool(roles & {"doc-noteref", "doc-backlink"})
+                    or bool(classes & {"epub-noteref", "epub-backlink"})
+                    or href.startswith("#R_")
+                )
+                if not is_skip_link:
                     walk(child)
             else:
                 walk(child)

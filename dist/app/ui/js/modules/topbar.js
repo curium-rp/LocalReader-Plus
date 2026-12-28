@@ -7,6 +7,7 @@ import { openTypoMenu, closeTypoMenu } from "./typography.js";
 import { openFilesUI } from "./files_UI.js";
 import { openHistoryUI } from "./history.js";
 import { clickSidebarToggle } from "./sidebar.js";
+import { openModelManagerModal } from "./downloader.js";
 
 function nativeApi() {
   return window.pywebview?.api || null;
@@ -150,6 +151,10 @@ function wireFileMenu() {
   document.getElementById("topbarExportAudioBtn")?.addEventListener("click", () => {
     closeAllMenus();
     document.getElementById("exportBtn")?.click();
+  });
+  document.getElementById("topbarResourcesBtn")?.addEventListener("click", () => {
+    closeAllMenus();
+    void openModelManagerModal("updates");
   });
 }
 
@@ -431,8 +436,32 @@ function setFullscreenChrome(fullscreen) {
   }
 }
 
+function isNativeFrame() {
+  return document.documentElement.dataset.nativeFrame === "true";
+}
+
+function setNativeFrameChrome(enabled) {
+  const native = !!enabled;
+  if (native) document.documentElement.dataset.nativeFrame = "true";
+  else delete document.documentElement.dataset.nativeFrame;
+  const controls = document.querySelector(".window-controls");
+  if (controls) {
+    controls.hidden = native;
+    controls.setAttribute("aria-hidden", native ? "true" : "false");
+    controls.querySelectorAll("button").forEach((btn) => {
+      btn.disabled = native;
+      btn.tabIndex = native ? -1 : 0;
+    });
+  }
+  const dragEl = document.getElementById("titlebarDrag");
+  if (dragEl) dragEl.hidden = native;
+}
+
 function applyWindowState(state) {
   if (!state || typeof state !== "object") return;
+  if (typeof state.native_frame === "boolean") {
+    setNativeFrameChrome(state.native_frame);
+  }
   if (state.fullscreen) {
     setFullscreenChrome(true);
     return;
@@ -482,6 +511,7 @@ async function toggleFullscreen() {
 }
 
 function wireWindowControls() {
+  setNativeFrameChrome(isNativeFrame());
   window.__lrSetMaximized = setMaximizedChrome;
   window.__lrSetFullscreen = setFullscreenChrome;
   window.__lrSetMaxHover = () => {
@@ -494,25 +524,42 @@ function wireWindowControls() {
     document.getElementById("winRestoreBtn")?.classList.remove("active-native");
   };
 
-  document.getElementById("winMinBtn")?.addEventListener("click", () => nativeCall("minimize"));
+  document.getElementById("winMinBtn")?.addEventListener("click", () => {
+    if (isNativeFrame()) return;
+    nativeCall("minimize");
+  });
   document.getElementById("winMaxBtn")?.addEventListener("click", (e) => {
+    if (isNativeFrame()) return;
     e.preventDefault();
     e.stopPropagation();
     toggleMaximize();
   });
   document.getElementById("winRestoreBtn")?.addEventListener("click", (e) => {
+    if (isNativeFrame()) return;
     e.preventDefault();
     e.stopPropagation();
     toggleMaximize();
   });
-  document.getElementById("winCloseBtn")?.addEventListener("click", (e) => {
+  let closePending = false;
+  document.getElementById("winCloseBtn")?.addEventListener("click", async (e) => {
+    if (isNativeFrame() || closePending) return;
+    closePending = true;
     e.preventDefault();
     e.stopPropagation();
+    try {
+      if (typeof window.__lrFlushBeforeClose === "function") {
+        await Promise.race([
+          window.__lrFlushBeforeClose(),
+          new Promise((resolve) => setTimeout(resolve, 600)),
+        ]);
+      }
+    } catch (_) {}
     nativeCall("close");
   });
 
   const bar = document.getElementById("appTopBar");
   bar?.addEventListener("dblclick", (e) => {
+    if (isNativeFrame()) return;
     if (e.target.closest("button, input, select, .no-drag, .pywebview-no-drag")) return;
     toggleMaximize();
   });
@@ -530,6 +577,7 @@ function wireWindowControls() {
   syncFromNative();
 
   window.addEventListener("keydown", (e) => {
+    if (isNativeFrame()) return;
     if (e.key !== "F11") return;
     e.preventDefault();
     e.stopPropagation();
@@ -552,6 +600,7 @@ function wireTitlebarDrag() {
   const DRAG_THRESHOLD = 5;
 
   targetEl.addEventListener("pointerdown", (e) => {
+    if (isNativeFrame()) return;
     if (e.button !== 0) return;
     if (e.target.closest("button, input, select, .no-drag, .pywebview-no-drag")) return;
 
@@ -578,7 +627,7 @@ function wireTitlebarDrag() {
   });
 
   window.addEventListener("pointermove", (e) => {
-    if (!isDown || hasDragged) return;
+    if (isNativeFrame() || !isDown || hasDragged) return;
 
     const currentScreenX = Math.round(e.screenX || 0);
     const currentScreenY = Math.round(e.screenY || 0);

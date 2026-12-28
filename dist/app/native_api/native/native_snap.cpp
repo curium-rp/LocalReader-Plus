@@ -7,6 +7,7 @@
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <mutex>
 #include <unordered_set>
 
@@ -20,11 +21,9 @@
 //
 // Compilation & Tools Reference (Windows x64):
 //   MSVC (Recommended):
-//     cl.exe /O2 /LD /utf-8 /EHsc /std:c++17 native_snap.cpp /Fe:..\native_snap.dll user32.lib comctl32.lib /link /OPT:REF /OPT:ICF
-//     -> Result: 134 KB (dynamic UCRT)
+//     cl.exe /O2 /LD /utf-8 /EHsc /std:c++17 native_snap.cpp /Fe:..\native_snap.dll user32.lib comctl32.lib shell32.lib /link /OPT:REF /OPT:ICF
 //   MinGW GCC Fallback:
-//     g++ -O3 -shared -static -std=c++17 native_snap.cpp -o ..\native_snap.dll -luser32 -lcomctl32
-//     -> Result: 656 KB (static runtime)
+//     g++ -O3 -shared -static -std=c++17 native_snap.cpp -o ..\native_snap.dll -luser32 -lcomctl32 -lshell32
 
 static const UINT_PTR SNAP_SUBCLASS_ID = 0x534E4150; // 'SNAP'
 
@@ -60,8 +59,9 @@ static LPARAM CursorLParam() {
     return MAKELPARAM(pt.x, pt.y);
 }
 
-static bool IsLeftButtonDown() {
-    return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+static bool IsPrimaryButtonDown() {
+    const int vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
 static bool SysCommand(HWND hwnd, WPARAM cmd) {
@@ -70,6 +70,39 @@ static bool SysCommand(HWND hwnd, WPARAM cmd) {
     }
     SendMessageW(hwnd, WM_SYSCOMMAND, cmd, 0);
     return true;
+}
+
+static void InsetForAutoHideTaskbar(HMONITOR hMon, const MONITORINFO& mi, RECT& rc) {
+    // Only adjust when work area matches full monitor (no always-visible taskbar reserving space).
+    if (mi.rcWork.left != mi.rcMonitor.left ||
+        mi.rcWork.top != mi.rcMonitor.top ||
+        mi.rcWork.right != mi.rcMonitor.right ||
+        mi.rcWork.bottom != mi.rcMonitor.bottom) {
+        return;
+    }
+    APPBARDATA stateData = {};
+    stateData.cbSize = sizeof(stateData);
+    if ((SHAppBarMessage(ABM_GETSTATE, &stateData) & ABS_AUTOHIDE) == 0) {
+        return;
+    }
+    constexpr int kAutoHideInset = 2;
+    const UINT edges[4] = { ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT };
+    for (UINT edge : edges) {
+        APPBARDATA abd = {};
+        abd.cbSize = sizeof(abd);
+        abd.uEdge = edge;
+        abd.rc = mi.rcMonitor;
+        HWND bar = reinterpret_cast<HWND>(SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &abd));
+        if (!bar) continue;
+        if (MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) != hMon) continue;
+        switch (edge) {
+            case ABE_BOTTOM: rc.bottom -= kAutoHideInset; break;
+            case ABE_TOP:    rc.top    += kAutoHideInset; break;
+            case ABE_LEFT:   rc.left   += kAutoHideInset; break;
+            case ABE_RIGHT:  rc.right  -= kAutoHideInset; break;
+            default: break;
+        }
+    }
 }
 
 extern "C" {
@@ -97,10 +130,10 @@ __declspec(dllexport) bool StartNativeMove(HWND hwnd, int screenX, int screenY) 
         return false;
     }
     ReleaseCapture();
-    // JS → Python is async. A completed click can already have released the
+    // JS -> Python is async. A completed click can already have released the
     // button; starting the DWM drag loop then leaves capture stuck until the
     // next click. Only enter the modal loop while the button is still down.
-    if (!IsLeftButtonDown()) {
+    if (!IsPrimaryButtonDown()) {
         return false;
     }
     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, CursorLParam());
@@ -111,14 +144,14 @@ __declspec(dllexport) bool StartNativeMove(HWND hwnd, int screenX, int screenY) 
 __declspec(dllexport) bool StartNativeResize(HWND hwnd, int hitTestEdge, int screenX, int screenY) {
     (void)screenX;
     (void)screenY;
-    if (!hwnd || !IsWindow(hwnd) || hitTestEdge == 0) {
+    if (!hwnd || !IsWindow(hwnd) || hitTestEdge < HTLEFT || hitTestEdge > HTBOTTOMRIGHT) {
         return false;
     }
     ReleaseCapture();
-    if (!IsLeftButtonDown()) {
+    if (!IsPrimaryButtonDown()) {
         return false;
     }
-    SendMessageW(hwnd, WM_NCLBUTTONDOWN, (WPARAM)hitTestEdge, CursorLParam());
+    SendMessageW(hwnd, WM_NCLBUTTONDOWN, static_cast<WPARAM>(hitTestEdge), CursorLParam());
     ReleaseCapture();
     return true;
 }
@@ -136,7 +169,7 @@ __declspec(dllexport) bool SnapMinimize(HWND hwnd) {
 }
 
 __declspec(dllexport) bool SnapApplyGeometry(HWND hwnd, int x, int y, int width, int height) {
-    if (!hwnd || !IsWindow(hwnd)) {
+    if (!hwnd || !IsWindow(hwnd) || width <= 0 || height <= 0) {
         return false;
     }
     return SetWindowPos(
@@ -236,12 +269,15 @@ static LRESULT CALLBACK ParentSubclassProc(
 
     switch (msg) {
         case WM_NCCALCSIZE: {
-            if (wParam && IsZoomed(hwnd)) {
+            if (wParam && lParam && IsZoomed(hwnd)) {
                 HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                MONITORINFO mi = { sizeof(MONITORINFO) };
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
                 if (GetMonitorInfoW(hMon, &mi)) {
-                    NCCALCSIZE_PARAMS* params = (NCCALCSIZE_PARAMS*)lParam;
-                    params->rgrc[0] = mi.rcWork;
+                    auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                    RECT work = mi.rcWork;
+                    InsetForAutoHideTaskbar(hMon, mi, work);
+                    params->rgrc[0] = work;
                 }
             }
             return 0;

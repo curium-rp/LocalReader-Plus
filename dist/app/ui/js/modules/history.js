@@ -70,8 +70,6 @@ function saveColWidths() {
   }).catch(() => {});
 }
 
-syncColWidthsFromStorage();
-
 function detailsColTemplate() {
   return `${colWidths.name}px ${HANDLE_W}px ${colWidths.progress}px ${HANDLE_W}px ${colWidths.pages}px ${HANDLE_W}px ${colWidths.lastOpened}px ${HANDLE_W}px ${colWidths.status}px`;
 }
@@ -104,21 +102,29 @@ function attachColResize(handle, key) {
     e.stopPropagation();
     const startX = e.clientX;
     const startW = colWidths[key];
+    let active = true;
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
     const onMove = (ev) => {
+      if (!active) return;
       colWidths[key] = Math.max(COL_MIN[key], Math.round(startW + (ev.clientX - startX)));
       applyDetailsColWidths();
     };
-    const onUp = () => {
+    const finish = () => {
+      if (!active) return;
+      active = false;
       document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointerup", finish);
+      document.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", finish);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       saveColWidths();
     };
     document.addEventListener("pointermove", onMove);
-    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointerup", finish);
+    document.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", finish);
   });
 }
 
@@ -417,7 +423,11 @@ function renderHistoryList() {
       if (typeof window !== "undefined" && typeof window.closeFilesUI === "function") {
         window.closeFilesUI();
       }
-      await selectDocument(item);
+      if (typeof window !== "undefined" && typeof window.selectDocById === "function") {
+        await window.selectDocById(item.id);
+      } else {
+        await selectDocument(item);
+      }
     };
     row.addEventListener("click", openItem);
     row.addEventListener("contextmenu", (e) => {

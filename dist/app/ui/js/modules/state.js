@@ -3,6 +3,11 @@ export const state = {
     // Documents
     currentDoc: null,
     currentPages: [],
+    metadata: null,
+    tocMap: [],
+    footnoteIndex: null,
+    placeDoc: null,
+    smartStartPage: 0,
     
     // Decoupled Pointers
     readingPageIndex: 0,    // Where the voice is
@@ -18,6 +23,7 @@ export const state = {
     isPlaying: false,
     audioContext: null,
     currentAudioSource: null,
+    currentGainNode: null,
     audioBufferCache: new Map(),
     MAX_AUDIO_CACHE: 10,
 
@@ -28,10 +34,18 @@ export const state = {
     rules: [],
     ignoreList: [],
     engineMode: 'gpu',
+    selectedModel: null,
+    activeModel: null,
+    activeHardware: null,
     currentSearchQuery: '',
+    searchTargetSnippet: '',
+    searchTargetPage: undefined,
+    searchMatchCase: false,
+    searchWholeWord: false,
     searchDebounceTimer: null, // unused yet — keep for later (debounced library search)
     jumpTimer: null,
     pauseSettings: { comma: 0, period: 0, spam: 0, question: 600, exclamation: 600, colon: 400, semicolon: 400, newline: 0 },
+    behaviorSettings: { H: 2000, Img: 3000, S: 1000, N: 500 },
 
     // Voices & Language
     voice: 'af_heart',
@@ -39,6 +53,7 @@ export const state = {
     blendExpression: '',
     currentLangIndex: 0, // unused yet — keep for later (UI language cycling)
     currentTranslations: {}, // unused yet — keep for later (loaded locale strings)
+    translations: {}, // loaded locale strings (used by ui.js / tts.js / app.js)
     languages: ['en', 'fr', 'es', 'zh'], // unused yet — keep for later (supported UI locales)
     uiLanguage: 'en',
     bookLanguage: null, // BCP 47 from EPUB/PDF metadata; not the UI chrome language

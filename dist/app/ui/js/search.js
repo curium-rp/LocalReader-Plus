@@ -17,6 +17,8 @@ import { state } from "./modules/state.js";
 import { fetchJSON } from "./modules/api.js";
 import { showToast, escapeRegex } from "./modules/ui.js";
 import { renderPage } from "./modules/library.js";
+import { getRenderSeq, scheduleCameraLog } from "./modules/camera.js";
+import { isHorizontalMode, revealInSpread } from "./modules/horizontal.js";
 
 function closeSearchMode() {
   const modal = document.getElementById("searchModal");
@@ -102,17 +104,26 @@ async function activateSearchResult(item) {
   document.getElementById("searchModal").classList.add("hidden");
   await renderPage();
 
-  let checkCount = 0;
-  const scrollInterval = setInterval(() => {
+  const seq = getRenderSeq();
+  const focusHighlight = (attempt = 0) => {
+    if (getRenderSeq() !== seq) return;
     const finalHl = document.querySelector(".search-highlight");
     if (finalHl) {
-      clearInterval(scrollInterval);
-      finalHl.scrollIntoView({ behavior: "smooth", block: "center" });
-    } else if (checkCount > 20) {
-      clearInterval(scrollInterval);
+      if (isHorizontalMode()) {
+        revealInSpread(finalHl);
+      } else {
+        finalHl.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      scheduleCameraLog();
+      return;
     }
-    checkCount++;
-  }, 100);
+    if (attempt < 10) {
+      setTimeout(() => focusHighlight(attempt + 1), 80);
+    } else {
+      scheduleCameraLog();
+    }
+  };
+  requestAnimationFrame(() => focusHighlight(0));
 }
 
 function handleSearchPopupKeys(e) {

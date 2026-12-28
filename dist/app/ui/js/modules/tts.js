@@ -4,22 +4,27 @@ import { showToast, renderIcons, setMonitorPreview, syncBackToReadingButton } fr
 import {
   renderPage,
   getSentencesForPage,
-  findTocEntryForPage,
   clearActiveSentenceHighlights,
-  validTags,
   getCurrentReaderElement,
   getReaderSpeechPage,
-  isReaderTextBlank,
+  bindPlaybackStopper,
 } from "./library.js";
+import { keepInFocus, scheduleCameraLog } from "./camera.js";
+import { captureReadingAnchor } from "./location.js";
+import {
+  getChapterModel,
+  resolveUnitSpeech,
+  resolveRawSpeechFallback,
+  isReaderTextBlank,
+  getPaintedUnitElement,
+} from "./chapter-model.js";
 import { isSyncActive, syncState, recordSyncAudio, suppressSyncAudio, clearTimeCutAudio } from "../falco_api/falcotype-sync-state.js";
 import { SyncSpeechCache } from "../falco_api/sync-speech-cache.js";
 import { revealInSpread } from "./horizontal.js";
-import { keepInFocus } from "./library.js";
-import { updateProgressDisplay, getProgressMetrics } from "./progress.js";
+import { updateProgressDisplay, saveReadingProgress } from "./progress.js";
 import { updateWakeLock } from "./wakelock.js";
 import { VOICE_BENCHMARKS } from "./blending.js";
 
-let saveProgressTimeout = null;
 let currentSynthesisId = 0; // 🌟 ADDED: Bulletproof lock to prevent voice overlap
 let preparedSyncAudio = null;
 let pausedSyncSource = null;
@@ -112,7 +117,7 @@ async function preCacheSyncSentences() {
       const needed = 2 - index - retained.length;
       const units = mapped.sentences.slice(-needed).map((text, offset) => {
         const cursor = Math.max(0, mapped.sentences.length - needed) + offset;
-        return syncCacheUnit(readerSpeechUnit(text, mapped.elements[cursor], previous), previous, cursor, speechKey);
+        return syncCacheUnit(readerSpeechUnit(text, mapped.elements[cursor], previous, mapped.units?.[cursor]), previous, cursor, speechKey);
       });
       retained.unshift(...units);
     }
@@ -121,7 +126,7 @@ async function preCacheSyncSentences() {
       const mapped = await getReaderSpeechPage(page);
       if (!valid()) return;
       if (mapped) for (; cursor < mapped.sentences.length; cursor++) {
-        const speech = readerSpeechUnit(mapped.sentences[cursor], mapped.elements[cursor], page);
+        const speech = readerSpeechUnit(mapped.sentences[cursor], mapped.elements[cursor], page, mapped.units?.[cursor]);
         const unit = syncCacheUnit(speech, page, cursor, speechKey);
         retained.push(unit);
         if (page > pageIndex || cursor > index) forward.push(unit);
@@ -309,7 +314,7 @@ function syncPlayPauseIcons(icon) {
   renderIcons();
 }
 
-export function stopPlayback() {
+export function stopPlayback({ save = true } = {}) {
   pausedSyncSource = null;
   state.isPlaying = false;
   syncState.playbackGeneration++;
@@ -346,8 +351,10 @@ export function stopPlayback() {
     state.currentGainNode = null;
   }
   updateWakeLock();
-  saveProgress(true); // 🌟 Session buffer: flush checkpoint on pause/stop
+  if (save) saveProgress(true); // 🌟 Session buffer: flush checkpoint on pause/stop
 }
+
+bindPlaybackStopper(stopPlayback);
 
 export async function pauseSyncPlayback() {
   if (!isSyncActive() || syncState.advancement !== "status") return stopPlayback();
@@ -403,59 +410,39 @@ export async function resumeSyncPlayback() {
   startPlayback();
 }
 
-function readerSpeechUnit(text, currentEl, pageIndex) {
-  let bType = "N";
-  const hasNarrative = /[a-zA-Z0-9\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\uFF00-\uFF9F\u4E00-\u9FAF\u3400-\u4DBF]/.test(
-    currentEl ? (currentEl.textContent || "") : text);
-  const heading = currentEl?.closest('h1, h2, h3, h4, h5, h6');
-  const headingTag = text.match(/<h([1-6])/i);
-  if (heading) bType = heading.tagName.toUpperCase();
-  else if (!currentEl && headingTag) bType = "H" + headingTag[1];
-  else if (currentEl?.tagName.toLowerCase() === 's' || currentEl?.closest('s, .scene-break') ||
-      /<s\b/i.test(text) || /class="scene-break"/i.test(text)) bType = "S";
-  else if (currentEl?.tagName.toLowerCase() === 'img' || (!hasNarrative &&
-      (currentEl?.querySelector('img, svg') || /<img|<svg|\[IMAGE_/i.test(text)))) bType = "Img";
-
-  let cleanText = text.replace(/<(?:rt|rp)\b[^>]*>[\s\S]*?<\/(?:rt|rp)>/gi, '')
-    .replace(/<\/?br\s*\/?>/gi, ' ').replace(validTags, '').replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .replace(/\s+/g, ' ').trim().replace(/\s+([,.:;!?])/g, '$1');
-  if (text.endsWith('\n')) cleanText += '\n';
-  let rescuedTitle = null;
-  if (!cleanText.trim() && bType.startsWith("H")) {
-    const sentenceId = currentEl ? currentEl.dataset?.sentenceId || currentEl.getAttribute('id') ||
-      currentEl.closest('[id^="s_"]')?.getAttribute('id') : text.match(/id=['"]([^'"]+)['"]/)?.[1];
-    const origId = currentEl ? currentEl.getAttribute('data-orig-id') ||
-      currentEl.closest('[id^="s_"]')?.getAttribute('data-orig-id') : text.match(/data-orig-id=['"]([^'"]+)['"]/)?.[1];
-    rescuedTitle = findTocEntryForPage(pageIndex, sentenceId, origId)?.title || null;
-    if (rescuedTitle) cleanText = rescuedTitle;
-    else bType = /<s\b/i.test(text) || currentEl?.closest('s, .scene-break') ? "S" :
-      /<img|<svg/i.test(text) || currentEl?.querySelector('img, svg') ? "Img" : "S";
-  }
-  if (bType === "Img" && !cleanText.trim()) cleanText = "Image.";
-  if (bType === "S" && !cleanText.trim()) cleanText = "•••";
-  const displayChars = (rescuedTitle || (bType === "Img" ? "🖼️ [Viewing Image]" :
-    bType === "S" && currentEl ? currentEl.textContent.trim() || cleanText.trim() || "•••" : cleanText.trim()))
-    .replace(/<[^>]+>/g, '').trim();
-  return { cleanText, bType, displayChars };
+function readerSpeechUnit(text, currentEl, pageIndex, unit = null) {
+  if (unit) return resolveUnitSpeech(unit);
+  return resolveRawSpeechFallback(text, currentEl, pageIndex);
 }
 
 // The reading sentence on screen: its highlight, the view kept on it, and progress.
 function showReadingPosition() {
-  if (state.viewPageIndex === state.readingPageIndex) {
+  const active = getPaintedUnitElement(state.readingPageIndex, state.currentSentenceIndex);
+  if (active) {
     clearActiveSentenceHighlights();
-    state.sentenceElements.forEach((el, i) => {
-      el.classList.add("sentence");
-      el.classList.toggle("active-sentence", i === state.currentSentenceIndex);
-    });
-    const active = state.sentenceElements[state.currentSentenceIndex];
+    active.classList.add("sentence", "active-sentence");
 
     // Horizontal spreads reveal the spread; vertical keeps the block in the focus zone
     // (images included: top-anchored, so a header image + its title don't double-jump).
-    if (active && state.autoScrollEnabled && !revealInSpread(active)) {
+    if (state.autoScrollEnabled && !revealInSpread(active)) {
       keepInFocus(active);
     }
+  } else if (state.viewPageIndex === state.readingPageIndex) {
+    clearActiveSentenceHighlights();
   }
   updateProgressDisplay();
+  if (state.currentDoc?.id) {
+    document.dispatchEvent(
+      new CustomEvent("lr-reading-position-changed", {
+        detail: {
+          docId: String(state.currentDoc.id),
+          pageIndex: state.readingPageIndex,
+          unitIndex: state.currentSentenceIndex,
+          anchor: captureReadingAnchor(state.readingPageIndex, state.currentSentenceIndex),
+        },
+      })
+    );
+  }
 }
 
 // A Book sync selection (FalcoType's run or the user's pick) on screen at once, the
@@ -465,7 +452,8 @@ export function showSyncPosition() {
   showReadingPosition();
   const text = state.readingSentences?.[state.currentSentenceIndex];
   if (typeof text !== "string") return;
-  const { bType, displayChars } = readerSpeechUnit(text, getCurrentReaderElement(), state.readingPageIndex);
+  const unit = getChapterModel(state.readingPageIndex)?.units?.[state.currentSentenceIndex] || null;
+  const { bType, displayChars } = readerSpeechUnit(text, unit?.element || getCurrentReaderElement(), state.readingPageIndex, unit);
   setMonitorPreview(displayChars, { center: bType === "Img" || bType === "S" });
 }
 
@@ -540,7 +528,7 @@ export async function playNext({ prepareOnly = false } = {}) {
         state.viewPageIndex = state.readingPageIndex;
         await renderPage();
       } else if (state.viewPageIndex === state.readingPageIndex) {
-        await renderPage();
+        await renderPage({ preserveSpread: true });
       }
       await playNext();
     } else {
@@ -548,22 +536,23 @@ export async function playNext({ prepareOnly = false } = {}) {
     }
     return;
   }
+  const chapterModel = getChapterModel(state.readingPageIndex);
+  const currentUnit = chapterModel?.units?.[state.currentSentenceIndex] || null;
+  const currentEl = currentUnit?.element || getCurrentReaderElement();
+
   // 🌟 THE PHANTOM IMAGE AUTO-SKIP: a duplicate image inside a header/block is skipped
   // BEFORE highlight + camera, otherwise the view jumps to it and instantly jumps again.
   if (!isSyncActive()) {
-    const phantomEl = state.sentenceElements ? state.sentenceElements[state.currentSentenceIndex] : null;
-    if (phantomEl && phantomEl.tagName.toLowerCase() === 'img' && phantomEl.closest('h1, h2, h3, h4, h5, h6, [id^="s_"], n')) {
+    if (currentUnit?.isDuplicateNestedImg || (currentEl && currentEl.tagName.toLowerCase() === 'img' && currentEl.parentElement?.closest('h1, h2, h3, h4, h5, h6, [id^="s_"], n'))) {
       state.currentSentenceIndex++;
       return playNext();
     }
   }
 
   showReadingPosition();
-  saveProgress();
+  void saveReadingProgress({ lazy: state.isPlaying, pulseStatus: false });
 
-  const currentEl = isSyncActive() ? getCurrentReaderElement() : (state.sentenceElements ? state.sentenceElements[state.currentSentenceIndex] : null);
-
-  const { cleanText, bType, displayChars } = readerSpeechUnit(text, currentEl, state.readingPageIndex);
+  const { cleanText, bType, displayChars } = readerSpeechUnit(text, currentEl, state.readingPageIndex, currentUnit);
 
   setMonitorPreview("⏳ Loading...", { center: true });
 
@@ -779,40 +768,33 @@ export async function jumpToSentence(i) {
     state.jumpTimer = null;
   }
 
+  const alreadyPainted = Boolean(getPaintedUnitElement(state.readingPageIndex, i));
   if (state.viewPageIndex !== state.readingPageIndex) {
     state.viewPageIndex = state.readingPageIndex;
-    await renderPage(); // Update UI highlight and content when switching pages
+    if (!alreadyPainted) {
+      await renderPage(); // Update UI highlight and content when switching pages
+    }
   }
+  syncBackToReadingButton();
+  scheduleCameraLog({ immediate: true });
 
+  const chapterModel = getChapterModel(state.readingPageIndex);
   // 🌟 THE PHANTOM IMAGE ROUTER: Redirect clicks and arrow keys from duplicate images to their parent header/block
-  if (state.sentenceElements && state.sentenceElements[i]) {
-    const el = state.sentenceElements[i];
-    if (el.tagName.toLowerCase() === 'img' && el.closest('h1, h2, h3, h4, h5, h6, [id^="s_"], n')) {
-        const parentHost = el.closest('h1, h2, h3, h4, h5, h6, [id^="s_"], n');
-        const hIndex = state.sentenceElements.indexOf(parentHost);
-        if (hIndex !== -1) {
-            i = hIndex;
-        }
+  const paintedEl = getPaintedUnitElement(state.readingPageIndex, i);
+  if (paintedEl && paintedEl.tagName.toLowerCase() === 'img' && paintedEl.parentElement?.closest('h1, h2, h3, h4, h5, h6, [id^="s_"], n')) {
+    const parentHost = paintedEl.parentElement.closest('h1, h2, h3, h4, h5, h6, [id^="s_"], n');
+    const hostIdx = Number(parentHost?.dataset?.unitIdx);
+    if (Number.isInteger(hostIdx) && hostIdx >= 0) {
+      i = hostIdx;
     }
   }
 
   state.currentSentenceIndex = i;
-  
-  if (state.sentenceElements && state.sentenceElements[i]) {
-    const targetEl = state.sentenceElements[i];
-    if (state.currentDoc) {
-        // 🌟 THE MISSING LINE FIX: Always update the mathematical fallback index!
-        // This guarantees renderPage() knows exactly where you are, even if the element has no ID.
-        state.currentDoc.lastSentenceIndex = i;
 
-        // 🌟 THE RUBBER-BAND FIX: 
-        const targetId = targetEl.dataset?.sentenceId || targetEl.getAttribute('id') || targetEl.closest('[id^="s_"]')?.getAttribute('id');
-        if (targetId) {
-            state.currentDoc.lastSentenceId = targetId;
-        } else {
-            state.currentDoc.lastSentenceId = null; 
-        }
-    }
+  if (state.currentDoc) {
+    state.currentDoc.lastSentenceIndex = i;
+    const unit = chapterModel?.units?.[i] || null;
+    state.currentDoc.lastSentenceId = unit ? (unit.sentenceId || null) : null;
   }
 
   // 🌟 UI FIX: Force the Play/Pause UI to update and sync the "Active/Blue" state unconditionally
@@ -828,73 +810,7 @@ export async function jumpToSentence(i) {
 }
 
 export async function saveProgress(flushImmediately = false) {
-  if (!state.currentDoc || state.placeDoc !== state.currentDoc) return;
-  // While a book opens, the indexes can still be the last book's.
-  if (syncState.managed && syncState.book !== "ready") return;
-
-  const currentEl = syncState.managed || isSyncActive() ? getCurrentReaderElement() : (state.sentenceElements ? state.sentenceElements[state.currentSentenceIndex] : null);
-  let sentenceIdString = null;
-  if (currentEl) {
-      sentenceIdString = currentEl.dataset?.sentenceId || currentEl.getAttribute('id') || currentEl.closest('[id^="s_"]')?.getAttribute('id') || currentEl.id || null;
-  }
-
-  state.currentDoc.currentPage = state.readingPageIndex;
-  state.currentDoc.lastSentenceId = sentenceIdString;
-  state.currentDoc.lastSentenceIndex = state.currentSentenceIndex;
-  const metrics = getProgressMetrics();
-  state.currentDoc.current_page = metrics.currentPage;
-  state.currentDoc.total_pages = metrics.totalPages;
-  state.currentDoc.progress_percent = Math.round(metrics.percent);
-  document.dispatchEvent(new CustomEvent("lr-progress-updated"));
-
-  const statusEl = document.getElementById("bookmarkStatus");
-  if (statusEl) {
-    statusEl.classList.remove("opacity-0", "animate-pulse");
-    void statusEl.offsetWidth; 
-    statusEl.classList.add("animate-pulse");
-    setTimeout(() => {
-      statusEl.classList.remove("animate-pulse");
-    }, 1000);
-  }
-
-  if (saveProgressTimeout) {
-      clearTimeout(saveProgressTimeout);
-      saveProgressTimeout = null;
-  }
-
-  const payload = {
-    currentPage: state.currentDoc.currentPage,
-    lastSentenceId: state.currentDoc.lastSentenceId,     
-    lastSentenceIndex: state.currentDoc.lastSentenceIndex, 
-    lastAccessed: Date.now(),
-    current_page: state.currentDoc.current_page,
-    total_pages: state.currentDoc.total_pages,
-    progress_percent: state.currentDoc.progress_percent,
-  };
-
-  const docId = state.currentDoc.id;
-
-  const sendPayload = async (isFlush) => {
-    try {
-      const url = `/api/library/progress/${docId}${isFlush ? "?flush=true" : ""}`;
-      await fetchJSON(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      console.log(`[Checkpoint] ${isFlush ? "Flushed to progress.json" : "Saved to progress.json"}. ID: ${sentenceIdString} | Fallback Index: ${payload.lastSentenceIndex}`);
-    } catch (e) {
-      console.error("[Checkpoint] Save progress failed", e);
-    }
-  };
-
-  if (flushImmediately) {
-    await sendPayload(true);
-  } else {
-    saveProgressTimeout = setTimeout(() => {
-      sendPayload(false);
-    }, 2000);
-  }
+  await saveReadingProgress({ flush: Boolean(flushImmediately), pulseStatus: true });
 }
 
 let isPreloading = false;
@@ -962,68 +878,16 @@ export async function preCacheNextSentences() {
       const nextText = targetSentences[targetSentenceIndex];
       if (!nextText || typeof nextText !== "string") continue;
 
-      let bType = "N";
-      let nextEl = null;
-      
-      if (targetPageIndex === state.readingPageIndex && state.sentenceElements) {
-          nextEl = state.sentenceElements[targetSentenceIndex];
-      }
+      const targetModel = getChapterModel(targetPageIndex);
+      const nextUnit = targetModel?.units?.[targetSentenceIndex] || null;
+      const nextEl = nextUnit?.element || null;
 
       // 🌟 THE PHANTOM IMAGE CACHE-SKIP: Prevent downloading the duplicate image
-      if (nextEl && nextEl.tagName.toLowerCase() === 'img' && nextEl.closest('h1, h2, h3, h4, h5, h6, [id^="s_"], n')) {
+      if (nextUnit?.isDuplicateNestedImg || (nextEl && nextEl.tagName.toLowerCase() === 'img' && nextEl.parentElement?.closest('h1, h2, h3, h4, h5, h6, [id^="s_"], n'))) {
           continue;
       }
 
-      const hasNarrativeInNext = /[a-zA-Z0-9\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\uFF00-\uFF9F\u4E00-\u9FAF\u3400-\u4DBF]/.test(
-          nextEl ? (nextEl.textContent || "") : nextText
-      );
-
-      if (nextEl) {
-          const hMatch = nextEl.closest('h1, h2, h3, h4, h5, h6');
-          if (hMatch) bType = hMatch.tagName.toUpperCase();
-          else if (nextEl.tagName.toLowerCase() === 's' || nextEl.closest('s, .scene-break')) bType = "S";
-          else if (nextEl.tagName.toLowerCase() === 'img' || (!hasNarrativeInNext && nextEl.querySelector('img, svg'))) bType = "Img";
-      } else {
-          const hMatch = nextText.match(/<h([1-6])/i);
-          if (hMatch) bType = "H" + hMatch[1];
-          else if (/<s\b/i.test(nextText) || /class="scene-break"/i.test(nextText)) bType = "S";
-          else if ((/<img|<svg/i.test(nextText) || /\[IMAGE_/i.test(nextText)) && !hasNarrativeInNext) bType = "Img";
-      }
-
-      let cleanText = nextText.replace(/<(?:rt|rp)\b[^>]*>[\s\S]*?<\/(?:rt|rp)>/gi, '').replace(/<\/?br\s*\/?>/gi, ' ').replace(validTags, '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
-      cleanText = cleanText.replace(/\s+([,.:;!?])/g, '$1');
-      if (nextText.endsWith('\n')) cleanText += '\n'; 
-  
-      // 🌟 THE IMAGE HEADER RESCUE INTERCEPTOR (PRE-CACHER) 🌟
-      let rescuedTitle = null;
-      if (cleanText.trim() === "" && bType.startsWith("H")) {
-          let sentenceId = null;
-          let origId = null;
-          if (nextEl) {
-              sentenceId = nextEl.dataset?.sentenceId || nextEl.getAttribute('id') || nextEl.closest('[id^="s_"]')?.getAttribute('id');
-              origId = nextEl.getAttribute('data-orig-id') || nextEl.closest('[id^="s_"]')?.getAttribute('data-orig-id');
-          } else {
-              const idMatch = nextText.match(/\sid=['"]([^'"]+)['"]/);
-              if (idMatch) sentenceId = idMatch[1];
-              const origMatch = nextText.match(/data-orig-id=['"]([^'"]+)['"]/);
-              if (origMatch) origId = origMatch[1];
-          }
-
-          const matchedToc = findTocEntryForPage(
-              targetPageIndex,
-              sentenceId,
-              origId
-          );
-          if (matchedToc && matchedToc.title) {
-              rescuedTitle = matchedToc.title;
-              cleanText = rescuedTitle;
-          }
-          
-          if (!rescuedTitle) {
-              bType = (/<s\b/i.test(nextText) || (nextEl && (nextEl.tagName.toLowerCase() === 's' || nextEl.closest('s, .scene-break')))) ? "S" : (/<img|<svg/i.test(nextText) || (nextEl && nextEl.querySelector('img, svg'))) ? "Img" : "S";
-          }
-      }
-
+      const { cleanText, bType } = readerSpeechUnit(nextText, nextEl, targetPageIndex, nextUnit);
       const hasNarrativeText = /[a-zA-Z0-9\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\uFF00-\uFF9F\u4E00-\u9FAF\u3400-\u4DBF]/.test(cleanText);
       
       if (bType === "N" && cleanText.trim().length < 2 && !hasNarrativeText) continue;

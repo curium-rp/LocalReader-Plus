@@ -19,9 +19,29 @@ let resizeTimer = null;
 let listenersBound = false;
 let layoutLock = false;
 let pendingLayout = null;
+let lastTrackedSpread = null;
+let lastTrackedAutoScroll = null;
+const horizontalCallbacks = {
+  onVerticalRealign: null,
+  onSpreadChange: null,
+  onSpreadFocusChanged: null,
+  shouldSuppressFocusCheck: null,
+};
 
 export function setHorizontalPageTurn(fn) {
   pageTurnHandler = typeof fn === "function" ? fn : null;
+}
+
+export function bindHorizontalCallbacks({
+  onVerticalRealign,
+  onSpreadChange,
+  onSpreadFocusChanged,
+  shouldSuppressFocusCheck,
+} = {}) {
+  if (typeof onVerticalRealign === "function") horizontalCallbacks.onVerticalRealign = onVerticalRealign;
+  if (typeof onSpreadChange === "function") horizontalCallbacks.onSpreadChange = onSpreadChange;
+  if (typeof onSpreadFocusChanged === "function") horizontalCallbacks.onSpreadFocusChanged = onSpreadFocusChanged;
+  if (typeof shouldSuppressFocusCheck === "function") horizontalCallbacks.shouldSuppressFocusCheck = shouldSuppressFocusCheck;
 }
 
 function paneEl() {
@@ -474,28 +494,11 @@ function afterLayout(cb) {
   requestAnimationFrame(run);
 }
 
-function ensureImagesLoadedForLayout() {
-  const text = textEl();
-  if (!text) return;
-  const pendingImgs = text.querySelectorAll("img.epub-image:not(.epub-icon)");
-  pendingImgs.forEach((img) => {
-    if (!img.complete && !img.dataset.layoutBound) {
-      img.dataset.layoutBound = "true";
-      const onDone = () => {
-        delete img.dataset.layoutBound;
-        if (isHorizontalMode()) {
-          layoutSpreads({ reset: false });
-        } else if (state.autoScrollEnabled && state.viewPageIndex === state.readingPageIndex) {
-          realignVerticalFocus();
-        }
-      };
-      img.addEventListener("load", onDone, { once: true });
-      img.addEventListener("error", onDone, { once: true });
-    }
-  });
-}
-
 export function realignVerticalFocus() {
+  if (horizontalCallbacks.onVerticalRealign) {
+    horizontalCallbacks.onVerticalRealign();
+    return;
+  }
   if (!state.currentDoc || !state.autoScrollEnabled || state.viewPageIndex !== state.readingPageIndex) {
     syncBackToReadingButton();
     return;
@@ -507,9 +510,8 @@ export function realignVerticalFocus() {
     const elRect = activeEl.getBoundingClientRect();
     const containerRect = scroller.getBoundingClientRect();
     const relativeTop = elRect.top - containerRect.top + scroller.scrollTop;
-    const centerPosition = relativeTop - (containerRect.height / 2) + (elRect.height / 2);
-    scroller.scrollTop = Math.max(0, centerPosition);
-    if (typeof updateActiveTOC === "function") updateActiveTOC();
+    const zoneTop = containerRect.height * 0.2;
+    scroller.scrollTop = Math.max(0, relativeTop - zoneTop);
   }
   syncBackToReadingButton();
 }
@@ -573,7 +575,6 @@ export function layoutSpreads({ reset = false, spreadIndex = null } = {}) {
         if (gen !== layoutGen) return;
         setPageBox();
         setColumnMetrics();
-        ensureImagesLoadedForLayout();
         const next = getScroller();
         if (!next) return;
         const landing = pendingSpread;
@@ -644,6 +645,8 @@ export async function flipSpread(dir) {
 
   snapScroll(scroller, left + step * stride);
   updateHorizontalSpreadFocus();
+  horizontalCallbacks.onSpreadChange?.();
+  document.dispatchEvent(new CustomEvent("lr-progress-tick"));
   return true;
 }
 
@@ -663,30 +666,54 @@ export function getElementSpreadIndex(el) {
 
 export function getActiveSentenceSpreadIndex() {
   const el = document.querySelector("#textContent .active-sentence")
+    || document.querySelector(`#textContent .sentence[data-page-index="${state.readingPageIndex}"][data-unit-idx="${state.currentSentenceIndex}"]`)
     || (state.sentenceElements && state.sentenceElements[state.currentSentenceIndex]);
   return getElementSpreadIndex(el);
 }
 
+export function syncHorizontalFocusBaseline() {
+  if (!isHorizontalMode()) return;
+  lastTrackedSpread = getSpreadIndex();
+  lastTrackedAutoScroll = state.autoScrollEnabled;
+}
+
 export function updateHorizontalSpreadFocus() {
   if (!isHorizontalMode()) return;
+  if (horizontalCallbacks.shouldSuppressFocusCheck?.()) return;
+  const currentSpread = getSpreadIndex();
   if (state.viewPageIndex !== state.readingPageIndex) {
     state.autoScrollEnabled = false;
   } else {
-    const currentSpread = getSpreadIndex();
     const activeSpread = getActiveSentenceSpreadIndex();
     if (activeSpread != null) {
       state.autoScrollEnabled = (currentSpread === activeSpread);
     }
   }
   syncBackToReadingButton();
+  if (currentSpread !== lastTrackedSpread || state.autoScrollEnabled !== lastTrackedAutoScroll) {
+    lastTrackedSpread = currentSpread;
+    lastTrackedAutoScroll = state.autoScrollEnabled;
+    if (horizontalCallbacks.onSpreadFocusChanged) {
+      horizontalCallbacks.onSpreadFocusChanged();
+    }
+  }
 }
 
-export function revealInSpread(el) {
-  if (!el || !isHorizontalMode()) return false;
+export function revealInSpread(el, { suppressFocus = false, onDone = null } = {}) {
+  if (!el || !isHorizontalMode()) {
+    if (typeof onDone === "function") onDone();
+    return false;
+  }
   afterLayout(() => {
-    if (!el.isConnected || !isHorizontalMode()) return;
+    if (!el.isConnected || !isHorizontalMode()) {
+      if (typeof onDone === "function") onDone();
+      return;
+    }
     const scroller = getScroller();
-    if (!scroller) return;
+    if (!scroller) {
+      if (typeof onDone === "function") onDone();
+      return;
+    }
     const er = el.getBoundingClientRect();
     const ar = scroller.getBoundingClientRect();
     const left = er.left - ar.left + scroller.scrollLeft;
@@ -700,7 +727,15 @@ export function revealInSpread(el) {
       scroller.scrollLeft = targetLeft;
       setTimeout(() => { isProgrammaticScroll = false; }, 150);
     }
-    updateHorizontalSpreadFocus();
+    if (suppressFocus) {
+      lastTrackedSpread = getSpreadIndex();
+      lastTrackedAutoScroll = state.autoScrollEnabled;
+    } else {
+      updateHorizontalSpreadFocus();
+    }
+    horizontalCallbacks.onSpreadChange?.();
+    document.dispatchEvent(new CustomEvent("lr-progress-tick"));
+    if (typeof onDone === "function") onDone();
   });
   return true;
 }
@@ -727,6 +762,7 @@ function onScrollerScroll() {
   spreadScrollTimer = setTimeout(() => {
     if (isResizeReflowing) return;
     updateHorizontalSpreadFocus();
+    horizontalCallbacks.onSpreadChange?.();
   }, 100);
 }
 
@@ -750,4 +786,9 @@ function bindListeners() {
     const area = document.querySelector(".content-area");
     if (area && area !== pane) ro.observe(area);
   }
+  const onFontsReady = () => {
+    if (isHorizontalMode()) onViewportChange();
+  };
+  document.fonts?.addEventListener?.("loadingdone", onFontsReady);
+  document.addEventListener("custom-font-loaded", onFontsReady);
 }

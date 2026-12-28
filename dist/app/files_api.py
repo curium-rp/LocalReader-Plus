@@ -2,7 +2,7 @@ import os
 import json
 import time
 import uuid
-import asyncio
+import ipaddress
 import subprocess
 import platform
 import threading
@@ -11,7 +11,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 try:
-    from fastapi import APIRouter, HTTPException
+    from fastapi import APIRouter, HTTPException, Request
     from pydantic import BaseModel
     router = APIRouter(prefix="/api/explorer", tags=["explorer"])
 except ImportError:
@@ -36,6 +36,9 @@ from .logic.memories import (
 )
 
 _tree_cache_lock = threading.RLock()
+_shelf_add_lock = threading.Lock()
+_columepx_lock = threading.Lock()
+_folder_picker_lock = threading.Lock()
 _tree_cache_session = uuid.uuid4().hex
 _tree_ram_cache = {}
 _tree_revisions = {}
@@ -50,17 +53,64 @@ def _next_scan_serial():
     return _scan_serial
 
 
+def _folder_display_name(path: Path) -> str:
+    return path.name or str(path)
+
+
+def _path_display_name(raw_path: str) -> str:
+    p_str = str(raw_path or "").strip()
+    if not p_str:
+        return ""
+    return Path(p_str).name or p_str
+
+
+def _norm_path_key(raw_path: str) -> str:
+    p_str = str(raw_path or "").strip()
+    if not p_str:
+        return ""
+    try:
+        resolved = str(Path(p_str).resolve())
+    except OSError:
+        resolved = p_str
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _evict_path_cache(path_id: str) -> None:
+    target_id = str(path_id)
+    _tree_ram_cache.pop(target_id, None)
+    _tree_revisions.pop(target_id, None)
+    _full_tree_serials.pop(target_id, None)
+    for key in list(_folder_refresh_serials):
+        if key[0] == target_id:
+            del _folder_refresh_serials[key]
+
+
+def _is_link_or_junction(path: Path, dir_entry: Optional[os.DirEntry] = None) -> bool:
+    try:
+        if dir_entry is not None:
+            if dir_entry.is_symlink():
+                return True
+        elif path.is_symlink():
+            return True
+        if hasattr(path, "is_junction") and path.is_junction():
+            return True
+    except OSError:
+        return True
+    return False
+
+
 def _tree_data_only(data):
     """Saved trees contain inventory only; scan times live in the master registry."""
     clean = copy.deepcopy(data)
     last_scan = 0
-    for key in ("scanned_at", "updated_at"):
+    for key in ("scanned_at", "updated_at", "last_scanned_at"):
         try:
             last_scan = max(last_scan, float(clean.pop(key, 0) or 0))
         except (TypeError, ValueError):
             pass
     clean.pop("revision", None)
     clean.pop("cache_session", None)
+    clean.pop("collapsed", None)
     def clear_folder(node):
         nonlocal last_scan
         if not isinstance(node, dict):
@@ -69,9 +119,19 @@ def _tree_data_only(data):
             last_scan = max(last_scan, float(node.pop("scanned_at", 0) or 0))
         except (TypeError, ValueError):
             pass
+        node.pop("path_id", None)
+        node.pop("root_name", None)
+        for book in node.get("files", []):
+            if isinstance(book, dict):
+                book.pop("path_id", None)
+                book.pop("root_name", None)
         for child in node.get("subfolders", []):
             clear_folder(child)
     clear_folder(clean.get("tree"))
+    for book in clean.get("flat_list", []):
+        if isinstance(book, dict):
+            book.pop("path_id", None)
+            book.pop("root_name", None)
     return clean, last_scan
 
 
@@ -83,36 +143,49 @@ def _cache_signature(file):
         return None
 
 
+def _ensure_cached_tree(path_id, root_path):
+    """Ensure the live RAM tree entry is loaded and up-to-date. Caller holds _tree_cache_lock."""
+    path_id = str(path_id)
+    file = get_tree_file_for_id(path_id)
+    signature = _cache_signature(file)
+    cached = _tree_ram_cache.get(path_id)
+    if not cached or cached["signature"] != signature or _norm_path_key(cached["root_path"]) != _norm_path_key(str(root_path)):
+        raw_root = str(root_path or "").strip()
+        data = {
+            "root_path": str(root_path),
+            "root_name": _path_display_name(raw_root),
+            "total_books": 0,
+            "tree": _empty_folder(Path(raw_root) if raw_root else None),
+            "flat_list": [],
+        }
+        if signature is not None:
+            try:
+                with file.open("r", encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                if isinstance(saved, dict) and _norm_path_key(saved.get("root_path", "")) == _norm_path_key(str(root_path)):
+                    data, legacy_time = _tree_data_only(saved)
+                    if data != saved:
+                        # One-time migration of scan logs previously embedded in trees.
+                        master = load_master_tree()
+                        if legacy_time > master["last_scanned_at"]:
+                            master["last_scanned_at"] = legacy_time
+                            save_master_tree(master)
+                        safe_save_json(file, data, indent=2)
+                        signature = _cache_signature(file)
+            except (OSError, ValueError, TypeError) as error:
+                print(f"[FilesAPI] Error reading {file.name}: {error}")
+        _tree_revisions[path_id] = _next_scan_serial()
+        _full_tree_serials[path_id] = _tree_revisions[path_id]
+        cached = {"root_path": str(root_path), "signature": signature, "data": data}
+        _tree_ram_cache[path_id] = cached
+    return cached
+
+
 def _cached_tree(path_id, root_path):
     """Return a copy of the live RAM tree, reloading if its saved snapshot changed."""
     path_id = str(path_id)
-    file = get_tree_file_for_id(path_id)
     with _tree_cache_lock:
-        signature = _cache_signature(file)
-        cached = _tree_ram_cache.get(path_id)
-        if not cached or cached["signature"] != signature or cached["root_path"] != str(root_path):
-            data = {"root_path": str(root_path), "root_name": Path(root_path).name,
-                    "total_books": 0, "tree": _empty_folder(Path(root_path)), "flat_list": []}
-            if signature is not None:
-                try:
-                    with file.open("r", encoding="utf-8") as handle:
-                        saved = json.load(handle)
-                    if isinstance(saved, dict) and Path(saved.get("root_path", "")) == Path(root_path):
-                        data, legacy_time = _tree_data_only(saved)
-                        if data != saved:
-                            # One-time migration of scan logs previously embedded in trees.
-                            master = load_master_tree()
-                            if legacy_time > master["last_scanned_at"]:
-                                master["last_scanned_at"] = legacy_time
-                                save_master_tree(master)
-                            safe_save_json(file, data, indent=2)
-                            signature = _cache_signature(file)
-                except (OSError, ValueError, TypeError) as error:
-                    print(f"[FilesAPI] Error reading {file.name}: {error}")
-            _tree_revisions[path_id] = _next_scan_serial()
-            _full_tree_serials[path_id] = _tree_revisions[path_id]
-            cached = {"root_path": str(root_path), "signature": signature, "data": data}
-            _tree_ram_cache[path_id] = cached
+        cached = _ensure_cached_tree(path_id, root_path)
         result = copy.deepcopy(cached["data"])
         result["revision"] = _tree_revisions[path_id]
         result["cache_session"] = _tree_cache_session
@@ -127,19 +200,25 @@ def _with_tree_cache_lock(function):
     return write
 
 
-def _empty_folder(path: Path) -> Dict[str, Any]:
+def _empty_folder(path: Optional[Path]) -> Dict[str, Any]:
+    if path is None:
+        return {
+            "name": "", "path": "", "is_dir": True,
+            "type": "File folder", "subfolders": [], "files": [],
+            "book_count": 0, "size_bytes": 0, "size_formatted": "",
+        }
     return {
-        "name": path.name, "path": str(path), "is_dir": True,
+        "name": _folder_display_name(path), "path": str(path), "is_dir": True,
         "type": "File folder", "subfolders": [], "files": [],
         "book_count": 0, "size_bytes": 0, "size_formatted": "",
     }
 
 
-def _find_folder(node: Dict[str, Any], path: Path):
-    if Path(node.get("path", "")) == path:
+def _find_folder(node: Dict[str, Any], target_key: str):
+    if _norm_path_key(node.get("path", "")) == target_key:
         return node
     for child in node.get("subfolders", []):
-        found = _find_folder(child, path)
+        found = _find_folder(child, target_key)
         if found is not None:
             return found
     return None
@@ -160,89 +239,151 @@ def format_file_size(size_in_bytes: int) -> str:
 def pick_folder_native() -> str:
     """
     Open native folder dialog across Windows, macOS, and Linux.
-    - Windows: Tkinter (topmost) -> PowerShell FolderBrowserDialog.
-    - macOS: AppleScript (osascript choose folder) -> Tkinter.
-    - Linux: zenity -> kdialog -> Tkinter.
+    - Desktop pywebview window: window.create_file_dialog(FOLDER)
+      (marshaled onto the WinForms STA UI thread on Windows)
+    - macOS fallback: AppleScript (osascript choose folder) -> Tkinter (main thread only)
+    - Linux fallback: zenity -> kdialog -> Tkinter (main thread only)
+    - Windows fallback: Tkinter (main thread only) -> PowerShell FolderBrowserDialog
     """
+    if not _folder_picker_lock.acquire(blocking=False):
+        return ""
+    try:
+        return _pick_folder_native_impl()
+    finally:
+        _folder_picker_lock.release()
+
+
+def _pick_folder_native_impl() -> str:
+    # 0. Prefer pywebview's native dialog when running in the desktop window
+    try:
+        import webview
+        if getattr(webview, "windows", None):
+            window = webview.windows[0]
+            dialog_type = getattr(getattr(webview, "FileDialog", None), "FOLDER", None)
+            if dialog_type is None:
+                dialog_type = getattr(webview, "FOLDER_DIALOG", None)
+            if dialog_type is not None:
+                try:
+                    home = Path.home()
+                    initial_dir = str(home) if home.is_dir() else ""
+                except Exception:
+                    initial_dir = ""
+
+                form = getattr(window, "native", None)
+                if form is not None and getattr(form, "InvokeRequired", False):
+                    # WinForms OpenFolderDialog uses COM IFileDialog and requires the STA UI thread.
+                    if (
+                        getattr(form, "IsHandleCreated", False)
+                        and not getattr(form, "Disposing", False)
+                        and not getattr(form, "IsDisposed", False)
+                    ):
+                        from System import Action
+
+                        done = threading.Event()
+                        box: Dict[str, Any] = {"picked": None, "error": None}
+
+                        def _run_on_ui():
+                            try:
+                                box["picked"] = window.create_file_dialog(dialog_type, directory=initial_dir)
+                            except Exception as exc:
+                                box["error"] = exc
+                            finally:
+                                done.set()
+
+                        form.BeginInvoke(Action(_run_on_ui))
+                        done.wait()
+                        if box["error"] is not None:
+                            raise box["error"]
+                        picked = box["picked"]
+                    else:
+                        return ""
+                else:
+                    picked = window.create_file_dialog(dialog_type, directory=initial_dir)
+
+                if not picked:
+                    return ""  # User cancelled — do NOT fall through to another dialog!
+                chosen = picked[0] if isinstance(picked, (list, tuple)) else str(picked)
+                if chosen and Path(chosen).is_dir():
+                    return str(Path(chosen).resolve())
+                return ""
+    except Exception as e:
+        print(f"[Manager] pywebview folder dialog failed: {e}")
+
     system = platform.system().lower()
 
     # 1. macOS Native Dialog via osascript
     if system == "darwin":
-        try:
-            cmd = [
+        for cmd in (
+            [
                 "osascript",
                 "-e",
                 'tell application (path to frontmost application as text) to set myFolder to choose folder with prompt "Select Book Folder"',
                 "-e",
                 "POSIX path of myFolder",
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            out = proc.stdout.strip()
-            if out and Path(out).is_dir():
-                return str(Path(out).resolve())
-        except Exception as e:
-            print(f"[Manager] macOS AppleScript dialog failed: {e}")
-
-        try:
-            cmd = ["osascript", "-e", 'POSIX path of (choose folder with prompt "Select Book Folder")']
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            out = proc.stdout.strip()
-            if out and Path(out).is_dir():
-                return str(Path(out).resolve())
-        except Exception as e:
-            print(f"[Manager] macOS simple osascript failed: {e}")
+            ],
+            ["osascript", "-e", 'POSIX path of (choose folder with prompt "Select Book Folder")'],
+        ):
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=None)
+                if proc.returncode != 0:
+                    stderr_l = (proc.stderr or "").lower()
+                    if "user canceled" in stderr_l or "user cancelled" in stderr_l or "-128" in stderr_l:
+                        return ""
+                    continue
+                out = proc.stdout.strip()
+                if out and Path(out).is_dir():
+                    return str(Path(out).resolve())
+                return ""
+            except FileNotFoundError:
+                break
+            except Exception as e:
+                print(f"[Manager] macOS AppleScript dialog failed: {e}")
 
     # 2. Linux Native Dialog via zenity or kdialog
     elif system == "linux":
         if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
             return ""
 
-        # Try Zenity (GNOME / GTK standard)
-        try:
-            proc = subprocess.run(
-                ["zenity", "--file-selection", "--directory", "--title=Select Book Folder"],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            out = proc.stdout.strip()
-            if out and Path(out).is_dir():
-                return str(Path(out).resolve())
-        except Exception as e:
-            print(f"[Manager] Linux zenity dialog failed: {e}")
+        linux_cmds = (
+            ("zenity", ["zenity", "--file-selection", "--directory", "--title=Select Book Folder"]),
+            ("kdialog", ["kdialog", "--getexistingdirectory", ".", "--title", "Select Book Folder"]),
+        )
+        for tool_name, cmd in linux_cmds:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=None)
+                if proc.returncode == 0:
+                    out = proc.stdout.strip()
+                    if out and Path(out).is_dir():
+                        return str(Path(out).resolve())
+                    return ""
+                if proc.returncode == 1:
+                    return ""
+            except FileNotFoundError:
+                continue
+            except Exception as e:
+                print(f"[Manager] Linux {tool_name} dialog failed: {e}")
 
-        # Try Kdialog (KDE / Qt standard)
+    # 3. Cross-Platform Tkinter (only safe on the main thread)
+    if threading.current_thread() is threading.main_thread():
         try:
-            proc = subprocess.run(
-                ["kdialog", "--getexistingdirectory", ".", "--title", "Select Book Folder"],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            out = proc.stdout.strip()
-            if out and Path(out).is_dir():
-                return str(Path(out).resolve())
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            selected = filedialog.askdirectory(title="Select Book Folder")
+            root.destroy()
+            if selected and Path(selected).is_dir():
+                return str(Path(selected).resolve())
+            return ""
         except Exception as e:
-            print(f"[Manager] Linux kdialog dialog failed: {e}")
-
-    # 3. Cross-Platform Tkinter (Windows, macOS, Linux fallback)
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        selected = filedialog.askdirectory(title="Select Book Folder")
-        root.destroy()
-        if selected:
-            return str(Path(selected).resolve())
-    except Exception as e:
-        print(f"[Manager] Tkinter dialog failed: {e}")
+            print(f"[Manager] Tkinter dialog failed: {e}")
 
     # 4. Windows PowerShell Fallback
     if system == "windows":
         try:
             ps_script = """
+            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
             Add-Type -AssemblyName System.Windows.Forms
             $f = New-Object System.Windows.Forms.FolderBrowserDialog
             $f.Description = 'Select Book Folder'
@@ -252,12 +393,15 @@ def pick_folder_native() -> str:
             }
             """
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                ["powershell", "-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script],
                 capture_output=True,
                 text=True,
-                timeout=120,
+                encoding="utf-8",
+                errors="replace",
+                timeout=None,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            out = proc.stdout.strip()
+            out = (proc.stdout or "").strip()
             if out and Path(out).is_dir():
                 return str(Path(out).resolve())
         except Exception as e:
@@ -290,9 +434,15 @@ def scan_folder_tree(root_path: Path, *, strict: bool = False) -> Dict[str, Any]
 
     flat_list: List[Dict[str, Any]] = []
 
+    def _safe_is_dir(entry: Path) -> bool:
+        try:
+            return entry.is_dir()
+        except OSError:
+            return False
+
     def _walk_dir(current_dir: Path) -> Dict[str, Any]:
         node: Dict[str, Any] = {
-            "name": current_dir.name,
+            "name": _folder_display_name(current_dir),
             "path": str(current_dir),
             "is_dir": True,
             "type": "File folder",
@@ -304,9 +454,9 @@ def scan_folder_tree(root_path: Path, *, strict: bool = False) -> Dict[str, Any]
         }
 
         try:
-            entries = sorted(list(current_dir.iterdir()), key=lambda e: (not e.is_dir(), e.name.lower()))
+            entries = sorted(list(current_dir.iterdir()), key=lambda e: (not _safe_is_dir(e), e.name.lower()))
         except (PermissionError, OSError) as err:
-            if strict:
+            if strict and current_dir == root_path:
                 raise
             print(f"[Manager] Access denied skipping: {current_dir} ({err})")
             return node
@@ -316,25 +466,29 @@ def scan_folder_tree(root_path: Path, *, strict: bool = False) -> Dict[str, Any]
             if entry.name.startswith(".") or entry.name.lower() in IGNORED_DIR_NAMES:
                 continue
 
-            if strict and (entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction())):
+            # Consistently skip child symlinks and junctions to avoid loops and match shallow refresh
+            if _is_link_or_junction(entry):
                 continue
 
-            if entry.is_dir():
+            try:
+                is_dir = entry.is_dir()
+                is_file = (not is_dir) and entry.is_file()
+            except OSError:
+                continue
+
+            if is_dir:
                 sub_node = _walk_dir(entry)
                 # Keep subfolders even if empty or containing books
                 node["subfolders"].append(sub_node)
                 node["book_count"] += sub_node["book_count"]
-            elif entry.is_file():
+            elif is_file:
                 if entry.suffix.lower() == ".epub":
                     try:
                         stat = entry.stat()
                         size_bytes = stat.st_size
                         mtime = stat.st_mtime
                     except OSError:
-                        if strict:
-                            raise
-                        size_bytes = 0
-                        mtime = 0.0
+                        continue
 
                     file_info = {
                         "name": entry.name,
@@ -373,7 +527,7 @@ def scan_folder_tree(root_path: Path, *, strict: bool = False) -> Dict[str, Any]
 
     tree_data = {
         "root_path": str(root_path),
-        "root_name": root_path.name or str(root_path),
+        "root_name": _folder_display_name(root_path),
         "total_books": len(flat_list),
         "tree": tree_node,
         "flat_list": flat_list,
@@ -414,6 +568,50 @@ def get_tree_file_for_id(path_id: str) -> Path:
 
 
 
+def stamp_tree_library(node: Any, path_id: str, root_name: str) -> None:
+    """Stamp path_id, root_name, is_dir, and type onto nested folders/files without a rescan."""
+    if not isinstance(node, dict):
+        return
+    node["path_id"] = path_id
+    node["root_name"] = root_name
+    if node.get("is_dir") is not False:
+        node["is_dir"] = True
+        node.setdefault("type", "File folder")
+        node.setdefault("size_bytes", 0)
+        node.setdefault("size_formatted", "")
+    for sub in node.get("subfolders") or []:
+        stamp_tree_library(sub, path_id, root_name)
+    for book in node.get("files") or []:
+        if not isinstance(book, dict):
+            continue
+        book["path_id"] = path_id
+        book["root_name"] = root_name
+        book["is_dir"] = False
+        book.setdefault("type", "EPUB")
+
+
+def _stamp_tree_payload(data: Dict[str, Any], path_id: str, root_name: str) -> Dict[str, Any]:
+    """Stamp path_id, root_name, is_dir, and type onto a tree copy and its flat_list."""
+    pid = str(path_id)
+    rname = root_name or _path_display_name(data.get("root_path", ""))
+    data["id"] = pid
+    data["root_name"] = rname
+    if isinstance(data.get("tree"), dict):
+        stamp_tree_library(data["tree"], pid, rname)
+    stamped_flat: List[Dict[str, Any]] = []
+    for book in data.get("flat_list") or []:
+        if not isinstance(book, dict):
+            continue
+        b_copy = dict(book)
+        b_copy["path_id"] = pid
+        b_copy["root_name"] = rname
+        b_copy["is_dir"] = False
+        b_copy.setdefault("type", "EPUB")
+        stamped_flat.append(b_copy)
+    data["flat_list"] = stamped_flat
+    return data
+
+
 @_with_tree_cache_lock
 def load_tree_log(path_id: Optional[str] = None) -> Dict[str, Any]:
     """
@@ -425,9 +623,11 @@ def load_tree_log(path_id: Optional[str] = None) -> Dict[str, Any]:
     if target_id:
         entry = next((p for p in master.get("paths", []) if str(p.get("id")) == str(target_id)), None)
         if entry is not None:
-            data = _cached_tree(target_id, entry.get("path", ""))
-            data["id"] = str(target_id)
-            data["collapsed"] = entry.get("collapsed", False)
+            pid = str(target_id)
+            data = _cached_tree(pid, entry.get("path", ""))
+            root_name = entry.get("name") or data.get("root_name") or _path_display_name(entry.get("path", ""))
+            _stamp_tree_payload(data, pid, root_name)
+            data["collapsed"] = bool(entry.get("collapsed", False))
             return data
 
     return {
@@ -437,27 +637,6 @@ def load_tree_log(path_id: Optional[str] = None) -> Dict[str, Any]:
         "tree": None,
         "flat_list": [],
     }
-
-
-def stamp_tree_library(node: Any, path_id: str, root_name: str) -> None:
-    """Stamp path_id, root_name, and type onto nested folders/files without a rescan."""
-    if not isinstance(node, dict):
-        return
-    node["path_id"] = path_id
-    node["root_name"] = root_name
-    if node.get("is_dir") is not False:
-        node.setdefault("type", "File folder")
-        node.setdefault("size_bytes", 0)
-        node.setdefault("size_formatted", "")
-    for sub in node.get("subfolders") or []:
-        stamp_tree_library(sub, path_id, root_name)
-    for book in node.get("files") or []:
-        if not isinstance(book, dict):
-            continue
-        book["path_id"] = path_id
-        book["root_name"] = root_name
-        book.setdefault("is_dir", False)
-        book.setdefault("type", "EPUB")
 
 
 @_with_tree_cache_lock
@@ -474,25 +653,18 @@ def load_all_trees() -> Dict[str, Any]:
 
     for p in paths:
         pid = str(p.get("id"))
-        tdata = _cached_tree(pid, p.get("path", ""))
-        tree_node = tdata.get("tree")
-        p_flat_list = tdata.get("flat_list", [])
+        raw_path = p.get("path", "")
+        tdata = _cached_tree(pid, raw_path)
+        if tdata.get("tree") is None:
+            raw_clean = str(raw_path or "").strip()
+            tdata["tree"] = _empty_folder(Path(raw_clean) if raw_clean else None)
 
-        # Opening the explorer reads caches only; browsing refreshes one folder.
-        if tree_node is None:
-            tree_node = _empty_folder(Path(p.get("path", "")))
+        root_name = p.get("name") or _path_display_name(raw_path)
+        _stamp_tree_payload(tdata, pid, root_name)
 
-        root_name = p.get("name") or Path(p.get("path", "")).name
-        stamp_tree_library(tree_node, pid, root_name)
-
-        # Tag each item in p_flat_list with path_id and root_name for multi-root searching
-        for book in p_flat_list:
-            b_copy = dict(book)
-            b_copy["path_id"] = pid
-            b_copy["root_name"] = root_name
-            b_copy.setdefault("is_dir", False)
-            b_copy.setdefault("type", "EPUB")
-            flat_list_all.append(b_copy)
+        tree_node = tdata["tree"]
+        p_flat_list = tdata["flat_list"]
+        flat_list_all.extend(p_flat_list)
 
         p_books = len(p_flat_list)
         total_books += p_books
@@ -500,19 +672,20 @@ def load_all_trees() -> Dict[str, Any]:
         trees.append({
             "id": pid,
             "name": root_name,
-            "path": p.get("path", ""),
+            "path": raw_path,
             "total_books": p_books,
-            "collapsed": p.get("collapsed", False),
+            "collapsed": bool(p.get("collapsed", False)),
             "revision": tdata["revision"],
             "cache_session": tdata["cache_session"],
             "tree": tree_node,
             "flat_list": p_flat_list,
         })
 
+    latest_master = load_master_tree()
     return {
         "active_id": master.get("active_id"),
-        "last_full_scan_at": master.get("last_full_scan_at", 0),
-        "last_scanned_at": load_master_tree()["last_scanned_at"],
+        "last_full_scan_at": latest_master.get("last_full_scan_at", 0),
+        "last_scanned_at": latest_master.get("last_scanned_at", 0),
         "paths": paths,
         "trees": trees,
         "total_books": total_books,
@@ -522,12 +695,25 @@ def load_all_trees() -> Dict[str, Any]:
 
 def refresh_folder(folder_path: str, path_id: str) -> Dict[str, Any]:
     """Refresh immediate entries of one cached folder without walking descendants."""
-    master = load_master_tree()
-    entry = next((p for p in master.get("paths", []) if str(p.get("id")) == str(path_id)), None)
-    if not entry:
-        raise HTTPException(status_code=404, detail="Library path is no longer registered")
-    root = Path(entry["path"]).resolve()
-    folder = Path(folder_path).resolve()
+    if not folder_path or not str(folder_path).strip():
+        raise HTTPException(status_code=400, detail="Folder path is required")
+    if not path_id or not str(path_id).strip():
+        raise HTTPException(status_code=400, detail="Library path ID is required")
+    pid = str(path_id).strip()
+
+    with _tree_cache_lock:
+        master = load_master_tree()
+        entry = next((p for p in master.get("paths", []) if str(p.get("id")) == pid), None)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Library path is no longer registered")
+        entry_path = entry["path"]
+
+    try:
+        root = Path(entry_path).resolve()
+        folder = Path(str(folder_path).strip()).resolve()
+    except OSError as error:
+        raise HTTPException(status_code=400, detail=f"Invalid folder path: {error}") from error
+
     if not folder.is_relative_to(root):
         raise HTTPException(status_code=400, detail="Folder is outside this library path")
     if not folder.is_dir():
@@ -536,8 +722,9 @@ def refresh_folder(folder_path: str, path_id: str) -> Dict[str, Any]:
     with _tree_cache_lock:
         # Load the baseline before issuing a ticket, so a newly loaded snapshot
         # does not invalidate its own first folder refresh.
-        _cached_tree(path_id, entry["path"])
+        _ensure_cached_tree(pid, entry_path)
         scan_serial = _next_scan_serial()
+
     folders, files = [], []
     try:
         with os.scandir(folder) as entries:
@@ -546,12 +733,20 @@ def refresh_folder(folder_path: str, path_id: str) -> Dict[str, Any]:
                     continue
                 path = Path(item.path)
                 # Background refresh must not follow links into other directories.
-                if item.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+                if _is_link_or_junction(path, item):
                     continue
-                if item.is_dir(follow_symlinks=False):
+                try:
+                    is_dir = item.is_dir(follow_symlinks=False)
+                    is_file = (not is_dir) and item.is_file(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
                     folders.append(path)
-                elif path.suffix.lower() == ".epub" and item.is_file(follow_symlinks=False):
-                    stat = item.stat(follow_symlinks=False)
+                elif is_file and path.suffix.lower() == ".epub":
+                    try:
+                        stat = item.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
                     files.append({
                         "name": path.name, "title": path.stem, "path": str(path),
                         "is_dir": False, "type": "EPUB", "ext": ".epub",
@@ -564,45 +759,87 @@ def refresh_folder(folder_path: str, path_id: str) -> Dict[str, Any]:
     with _tree_cache_lock:
         # A path can be edited/removed while its directory is being read.
         latest = load_master_tree()
-        current = next((p for p in latest.get("paths", []) if str(p.get("id")) == str(path_id)), None)
-        if current is None or Path(current["path"]).resolve() != root:
+        current = next((p for p in latest.get("paths", []) if str(p.get("id")) == pid), None)
+        if current is None or _norm_path_key(current.get("path", "")) != _norm_path_key(str(root)):
             raise HTTPException(status_code=409, detail="Library path changed during refresh")
-        data = load_tree_log(str(path_id))
+
+        cached = _ensure_cached_tree(pid, current["path"])
+        folder_key = (pid, str(root), str(folder))
+        if max(_full_tree_serials.get(pid, 0), _folder_refresh_serials.get(folder_key, 0)) > scan_serial:
+            result = load_tree_log(pid)
+            result["last_scanned_at"] = latest.get("last_scanned_at", 0)
+            return result
+
+        data = copy.deepcopy(cached["data"])
         tree = data.get("tree")
-        if not isinstance(tree, dict) or Path(data.get("root_path", "")) != root:
+        root_key = _norm_path_key(str(root))
+        if not isinstance(tree, dict) or _norm_path_key(data.get("root_path", "")) != root_key:
             tree = _empty_folder(root)
-            data = {"id": str(path_id), "root_path": str(root), "root_name": root.name,
-                    "tree": tree}
-        node = _find_folder(tree, folder)
+            data = {
+                "id": pid,
+                "root_path": str(root),
+                "root_name": _folder_display_name(root),
+                "tree": tree,
+            }
+        node = _find_folder(tree, _norm_path_key(str(folder)))
         if node is None:
             raise HTTPException(status_code=409, detail="Folder is no longer in the cached tree")
-        folder_key = (str(path_id), str(root), str(folder))
-        if max(_full_tree_serials.get(str(path_id), 0), _folder_refresh_serials.get(folder_key, 0)) > scan_serial:
-            return data
-        old_folders = {Path(child["path"]): child for child in node.get("subfolders", [])}
-        node["subfolders"] = [old_folders.get(path, _empty_folder(path))
-                              for path in sorted(folders, key=lambda path: path.name.lower())]
+
+        old_folders = {
+            _norm_path_key(child.get("path", "")): child
+            for child in node.get("subfolders", [])
+            if isinstance(child, dict) and child.get("path")
+        }
+        node["subfolders"] = [
+            old_folders.get(_norm_path_key(str(path)), _empty_folder(path))
+            for path in sorted(folders, key=lambda path: path.name.lower())
+        ]
         node["files"] = sorted(files, key=lambda item: item["name"].lower())
 
         # Rebuild counts/search from RAM; no descendant folders are read from disk.
         flat_list = []
-        def rebuild(cached):
-            count = len(cached.get("files", []))
-            for book in cached.get("files", []):
-                flat_list.append({**book, "rel_path": str(Path(book["path"]).relative_to(root))})
-            for child in cached.get("subfolders", []):
+        def rebuild(cached_node):
+            count = len(cached_node.get("files", []))
+            for book in cached_node.get("files", []):
+                try:
+                    rel_path = str(Path(book["path"]).relative_to(root))
+                except ValueError:
+                    rel_path = book.get("rel_path") or book.get("name") or Path(book["path"]).name
+                flat_list.append({**book, "rel_path": rel_path})
+            for child in cached_node.get("subfolders", []):
                 count += rebuild(child)
-            cached["book_count"] = count
+            cached_node["book_count"] = count
             return count
+
+        data["id"] = pid
+        data["root_path"] = str(root)
+        data["root_name"] = current.get("name") or _folder_display_name(root)
         data["total_books"] = rebuild(tree)
         data["flat_list"] = flat_list
-        data, _ = _tree_data_only(data)
-        latest["last_scanned_at"] = time.time()
+
+        target_file = get_tree_file_for_id(pid)
+        safe_save_json(target_file, data, indent=2)
+
+        scanned_at = time.time()
+        current["total_books"] = data["total_books"]
+        latest["last_scanned_at"] = scanned_at
         save_master_tree(latest)
-        _tree_ram_cache[str(path_id)]["data"] = data
-        _tree_revisions[str(path_id)] = _next_scan_serial()
+
+        rev = _next_scan_serial()
+        _tree_revisions[pid] = rev
         _folder_refresh_serials[folder_key] = scan_serial
-        return load_tree_log(str(path_id))
+        _tree_ram_cache[pid] = {
+            "root_path": str(root),
+            "signature": _cache_signature(target_file),
+            "data": data,
+        }
+
+        result = copy.deepcopy(data)
+        result["revision"] = rev
+        result["cache_session"] = _tree_cache_session
+        result["collapsed"] = bool(current.get("collapsed", False))
+        result["last_scanned_at"] = scanned_at
+        return _stamp_tree_payload(result, pid, data["root_name"])
 
 
 def rescan_path(path_id: str) -> Dict[str, Any]:
@@ -614,7 +851,7 @@ def rescan_path(path_id: str) -> Dict[str, Any]:
         if entry is None:
             raise HTTPException(status_code=404, detail="Library path is no longer registered")
         root = Path(entry["path"]).resolve()
-        _cached_tree(path_id, entry["path"])
+        _ensure_cached_tree(path_id, entry["path"])
         scan_serial = _next_scan_serial()
     try:
         data = scan_folder_tree(root, strict=True)
@@ -624,12 +861,17 @@ def rescan_path(path_id: str) -> Dict[str, Any]:
     with _tree_cache_lock:
         latest = load_master_tree()
         current = next((p for p in latest.get("paths", []) if str(p.get("id")) == path_id), None)
-        if current is None or Path(current["path"]).resolve() != root:
+        if current is None or _norm_path_key(current.get("path", "")) != _norm_path_key(str(root)):
             raise HTTPException(status_code=409, detail="Library path changed during rescan")
         if _full_tree_serials.get(path_id, 0) > scan_serial:
-            return load_tree_log(path_id)
+            result = load_tree_log(path_id)
+            result["last_scanned_at"] = latest.get("last_scanned_at", 0)
+            return result
         save_tree_log(data, path_id, activate=False)
-        return load_tree_log(path_id)
+        refreshed_master = load_master_tree()
+        result = load_tree_log(path_id)
+        result["last_scanned_at"] = refreshed_master.get("last_scanned_at", 0)
+        return result
 
 
 @_with_tree_cache_lock
@@ -641,6 +883,7 @@ def save_tree_log(tree_data: Dict[str, Any], path_id: Optional[str] = None, *, a
     master = load_master_tree()
     scanned_at = time.time()
     target_path = str(tree_data.get("root_path", "")).strip()
+    target_key = _norm_path_key(target_path)
 
     matched_entry = None
     if path_id:
@@ -649,21 +892,16 @@ def save_tree_log(tree_data: Dict[str, Any], path_id: Optional[str] = None, *, a
                 matched_entry = p
                 break
 
-    if not matched_entry and target_path:
+    if not matched_entry and target_key:
         for p in master["paths"]:
-            try:
-                if Path(p.get("path", "")).resolve() == Path(target_path).resolve():
-                    matched_entry = p
-                    break
-            except Exception:
-                if p.get("path", "").lower() == target_path.lower():
-                    matched_entry = p
-                    break
+            if _norm_path_key(p.get("path", "")) == target_key:
+                matched_entry = p
+                break
 
     if matched_entry:
         assigned_id = str(matched_entry["id"])
         matched_entry["path"] = target_path
-        matched_entry["name"] = tree_data.get("root_name") or Path(target_path).name
+        matched_entry["name"] = tree_data.get("root_name") or _path_display_name(target_path)
         matched_entry["scanned_at"] = scanned_at
         matched_entry["total_books"] = tree_data.get("total_books") or 0
         matched_entry["file"] = f"tree_{assigned_id}.json"
@@ -675,7 +913,7 @@ def save_tree_log(tree_data: Dict[str, Any], path_id: Optional[str] = None, *, a
             "id": assigned_id,
             "file": f"tree_{assigned_id}.json",
             "path": target_path,
-            "name": tree_data.get("root_name") or Path(target_path).name,
+            "name": tree_data.get("root_name") or _path_display_name(target_path),
             "scanned_at": scanned_at,
             "total_books": tree_data.get("total_books") or 0,
             "collapsed": False,
@@ -684,15 +922,21 @@ def save_tree_log(tree_data: Dict[str, Any], path_id: Optional[str] = None, *, a
 
     if activate:
         master["active_id"] = assigned_id
+    master["last_full_scan_at"] = scanned_at
     master["last_scanned_at"] = scanned_at
     target_file = get_tree_file_for_id(assigned_id)
     tree_data["id"] = assigned_id
     clean, _ = _tree_data_only(tree_data)
     safe_save_json(target_file, clean, indent=2)
     save_master_tree(master)
-    _tree_ram_cache.pop(assigned_id, None)
-    _tree_revisions[assigned_id] = _next_scan_serial()
-    _full_tree_serials[assigned_id] = _tree_revisions[assigned_id]
+    rev = _next_scan_serial()
+    _tree_revisions[assigned_id] = rev
+    _full_tree_serials[assigned_id] = rev
+    _tree_ram_cache[assigned_id] = {
+        "root_path": str(clean.get("root_path", target_path)),
+        "signature": _cache_signature(target_file),
+        "data": clean,
+    }
 
     return assigned_id
 
@@ -705,12 +949,7 @@ def delete_tree_path(path_id: str) -> Dict[str, Any]:
     """
     master = load_master_tree()
     target_id = str(path_id)
-    _tree_ram_cache.pop(target_id, None)
-    _tree_revisions.pop(target_id, None)
-    _full_tree_serials.pop(target_id, None)
-    for key in list(_folder_refresh_serials):
-        if key[0] == target_id:
-            del _folder_refresh_serials[key]
+    _evict_path_cache(target_id)
 
     target_file = get_tree_file_for_id(target_id)
     if target_file.exists():
@@ -737,18 +976,138 @@ def delete_tree_path(path_id: str) -> Dict[str, Any]:
     }
 
 
-
 @_with_tree_cache_lock
 def save_paths_order(ordered_paths: List[Dict[str, Any]], active_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Saves the user-arranged or A-Z sorted list of paths into master_tree.json.
+    Validates entries, deduplicates by ID and normalized path, cleans up removed
+    tree files/caches, and invalidates stale caches when an existing ID's path changed.
     """
     master = load_master_tree()
-    master["paths"] = ordered_paths
+    prev_by_id = {
+        str(p.get("id")): p
+        for p in master.get("paths", [])
+        if p.get("id") is not None and str(p.get("id")).strip()
+    }
+
+    cleaned_paths: List[Dict[str, Any]] = []
+    seen_ids = set()
+    seen_path_keys = set()
+    changed_path_ids = set()
+
+    for entry in ordered_paths:
+        if not isinstance(entry, dict):
+            raise HTTPException(status_code=400, detail="Invalid path entry format")
+        raw_path = str(entry.get("path") or "").strip()
+        if not raw_path:
+            raise HTTPException(status_code=400, detail="Path entry cannot have an empty path")
+        raw_id = entry.get("id")
+        if raw_id is None or not str(raw_id).strip():
+            raise HTTPException(status_code=400, detail=f"Path entry is missing a valid id: {raw_path}")
+        pid = str(raw_id).strip()
+        clean_file_id = "".join(c for c in pid if c.isalnum() or c in ("-", "_"))
+        if not clean_file_id:
+            raise HTTPException(status_code=400, detail=f"Invalid path id: {raw_id}")
+
+        try:
+            resolved_path = str(Path(raw_path).resolve())
+        except OSError:
+            resolved_path = raw_path
+
+        norm_key = _norm_path_key(resolved_path)
+        if pid in seen_ids or (norm_key and norm_key in seen_path_keys):
+            continue
+        seen_ids.add(pid)
+        if norm_key:
+            seen_path_keys.add(norm_key)
+
+        prev = prev_by_id.get(pid)
+        path_changed = prev is not None and _norm_path_key(prev.get("path", "")) != norm_key
+        if path_changed:
+            changed_path_ids.add(pid)
+
+        raw_name = str(entry.get("name") or "").strip()
+        name = raw_name or _path_display_name(resolved_path)
+        if "collapsed" in entry:
+            collapsed = bool(entry.get("collapsed"))
+        elif prev is not None:
+            collapsed = bool(prev.get("collapsed", False))
+        else:
+            collapsed = False
+
+        prev_scanned = 0 if (path_changed or prev is None) else (prev.get("scanned_at", 0) or 0)
+        prev_books = 0 if (path_changed or prev is None) else (prev.get("total_books", 0) or 0)
+
+        try:
+            incoming_scanned = float(entry.get("scanned_at") or 0)
+        except (TypeError, ValueError):
+            incoming_scanned = 0
+        try:
+            incoming_books = int(entry.get("total_books")) if entry.get("total_books") is not None else None
+        except (TypeError, ValueError):
+            incoming_books = None
+
+        if not path_changed and prev is not None and prev_scanned > incoming_scanned:
+            scanned_at = prev_scanned
+            total_books = prev_books
+        else:
+            scanned_at = incoming_scanned if incoming_scanned > 0 else prev_scanned
+            total_books = incoming_books if incoming_books is not None else prev_books
+
+        cleaned_paths.append({
+            "id": pid,
+            "file": f"tree_{clean_file_id}.json",
+            "path": resolved_path,
+            "name": name,
+            "scanned_at": scanned_at,
+            "total_books": total_books,
+            "collapsed": collapsed,
+        })
+
+    kept_ids = {p["id"] for p in cleaned_paths}
+    new_by_id = {p["id"]: p for p in cleaned_paths}
+
+    # Remove orphaned tree files and evict caches for deleted IDs
+    for old_id in prev_by_id:
+        if old_id not in kept_ids:
+            _evict_path_cache(old_id)
+            old_file = get_tree_file_for_id(old_id)
+            try:
+                old_file.unlink(missing_ok=True)
+            except OSError as e:
+                print(f"[Manager] Failed to remove orphaned tree file {old_file}: {e}")
+
+    # Evict caches and remove stale tree files when an existing ID changed its path
+    for pid in changed_path_ids:
+        _evict_path_cache(pid)
+        tree_file = get_tree_file_for_id(pid)
+        if tree_file.exists():
+            expected_key = _norm_path_key(new_by_id[pid]["path"])
+            remove_stale = False
+            try:
+                with tree_file.open("r", encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                if not isinstance(saved, dict) or _norm_path_key(saved.get("root_path", "")) != expected_key:
+                    remove_stale = True
+            except (OSError, ValueError, TypeError):
+                remove_stale = True
+            if remove_stale:
+                try:
+                    tree_file.unlink(missing_ok=True)
+                except OSError as e:
+                    print(f"[Manager] Failed to remove stale tree file {tree_file}: {e}")
+
+    master["paths"] = cleaned_paths
     if active_id is not None:
-        master["active_id"] = str(active_id) if active_id else None
-    elif master.get("active_id") not in [str(p.get("id")) for p in ordered_paths]:
-        master["active_id"] = ordered_paths[0]["id"] if ordered_paths else None
+        req_active = str(active_id).strip() if active_id else None
+        if not req_active:
+            master["active_id"] = None
+        elif req_active in kept_ids:
+            master["active_id"] = req_active
+        else:
+            master["active_id"] = cleaned_paths[0]["id"] if cleaned_paths else None
+    elif str(master.get("active_id")) not in kept_ids:
+        master["active_id"] = cleaned_paths[0]["id"] if cleaned_paths else None
 
     save_master_tree(master)
     return {"status": "ok", "master": master}
@@ -758,7 +1117,12 @@ def add_book_to_shelf(epub_path_str: str) -> Dict[str, Any]:
     """
     Registers an external EPUB path as userdata/library/<id>/info.json (no library.json row).
     """
-    epub_path = Path(epub_path_str).resolve()
+    if not epub_path_str or not str(epub_path_str).strip():
+        raise HTTPException(status_code=400, detail="EPUB path is required")
+    try:
+        epub_path = Path(str(epub_path_str).strip()).resolve()
+    except OSError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid file path: {e}") from e
     if not epub_path.exists() or not epub_path.is_file():
         raise HTTPException(status_code=404, detail=f"File not found: {epub_path_str}")
 
@@ -766,33 +1130,34 @@ def add_book_to_shelf(epub_path_str: str) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="Only .epub files are supported for path binding")
 
     target_str = str(epub_path)
-    existing_id = find_peek_id_by_path(target_str)
-    if existing_id:
-        info = load_book_info(existing_id) or {}
-        existing = peek_catalog_item(existing_id) or {
-            "id": existing_id,
-            "fileName": info.get("fileName") or epub_path.stem,
-            "title": info.get("title") or epub_path.stem,
+    with _shelf_add_lock:
+        existing_id = find_peek_id_by_path(target_str)
+        if existing_id:
+            info = load_book_info(existing_id) or {}
+            existing = peek_catalog_item(existing_id) or {
+                "id": existing_id,
+                "fileName": info.get("fileName") or epub_path.stem,
+                "title": info.get("title") or epub_path.stem,
+            }
+            return {"status": "already_in_shelf", "book": existing, "is_new": False}
+
+        doc_id = str(uuid.uuid4())
+        book_title = epub_path.stem
+
+        try:
+            cpp_manifest = call_peeker_manifest(epub_path)
+            meta = intercept_manifest(cpp_manifest, epub_path, doc_id=doc_id)
+            book_title = meta.get("title") or meta.get("fileName") or book_title
+        except Exception as e:
+            print(f"[Manager] Manifest intercept on add-to-shelf failed: {e}")
+            raise HTTPException(status_code=500, detail=f"Failed to index EPUB: {e}")
+
+        new_book = peek_catalog_item(doc_id) or {
+            "id": doc_id,
+            "fileName": book_title,
+            "title": book_title,
         }
-        return {"status": "already_in_shelf", "book": existing, "is_new": False}
-
-    doc_id = str(uuid.uuid4())
-    book_title = epub_path.stem
-
-    try:
-        cpp_manifest = call_peeker_manifest(epub_path)
-        meta = intercept_manifest(cpp_manifest, epub_path, doc_id=doc_id)
-        book_title = meta.get("title") or meta.get("fileName") or book_title
-    except Exception as e:
-        print(f"[Manager] Manifest intercept on add-to-shelf failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to index EPUB: {e}")
-
-    new_book = peek_catalog_item(doc_id) or {
-        "id": doc_id,
-        "fileName": book_title,
-        "title": book_title,
-    }
-    return {"status": "ok", "book": new_book, "is_new": True}
+        return {"status": "ok", "book": new_book, "is_new": True}
 
 
 # --- API Models ---
@@ -825,45 +1190,61 @@ class ColumnUpdateRequest(BaseModel):
 
 
 def read_columepx() -> Dict[str, Any]:
-    if columepx_file.exists():
-        try:
-            with open(columepx_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-    return {}
+    with _columepx_lock:
+        if columepx_file.exists():
+            try:
+                with open(columepx_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
 
 
 def save_columepx_data(view: str, widths: Dict[str, Any]) -> Dict[str, Any]:
-    current = read_columepx()
-    current[view] = widths
-    columepx_file.parent.mkdir(parents=True, exist_ok=True)
-    safe_save_json(columepx_file, current, indent=2)
-    return current
+    clean_view = str(view or "").strip()
+    if not clean_view:
+        raise HTTPException(status_code=400, detail="View name is required")
+    if not isinstance(widths, dict):
+        raise HTTPException(status_code=400, detail="Widths must be an object")
+    with _columepx_lock:
+        current: Dict[str, Any] = {}
+        if columepx_file.exists():
+            try:
+                with open(columepx_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    current = loaded
+            except Exception:
+                current = {}
+        current[clean_view] = widths
+        columepx_file.parent.mkdir(parents=True, exist_ok=True)
+        safe_save_json(columepx_file, current, indent=2)
+        return current
 
 
 # --- Router Endpoints ---
 if router is not None:
     @router.post("/pick-folder")
-    async def api_pick_folder():
+    def api_pick_folder():
         """Trigger the native OS folder picker dialog."""
-        selected = await asyncio.to_thread(pick_folder_native)
+        selected = pick_folder_native()
         return {"path": selected}
 
     @router.get("/paths")
-    async def api_get_paths():
+    def api_get_paths():
         """Return master_tree.json containing all registered book paths."""
-        return load_master_tree()
+        with _tree_cache_lock:
+            return load_master_tree()
 
     @router.post("/paths/save")
-    async def api_save_paths(payload: SavePathsPayload):
+    def api_save_paths(payload: SavePathsPayload):
         """Save reordered or sorted list of paths."""
         return save_paths_order(payload.paths, payload.active_id)
 
     @router.post("/paths/collapse")
-    async def api_collapse_path(payload: CollapsePayload):
+    def api_collapse_path(payload: CollapsePayload):
         """Update and persist collapsed status for a master path."""
         with _tree_cache_lock:
             master = load_master_tree()
@@ -879,51 +1260,67 @@ if router is not None:
         return {"status": "ok", "id": target_id, "collapsed": bool(payload.collapsed), "master": master}
 
     @router.delete("/path/{path_id}")
-    async def api_delete_path(path_id: str):
+    def api_delete_path(path_id: str):
         """Delete a path from the master registry and remove its tree file."""
         return delete_tree_path(path_id)
 
     @router.post("/scan")
-    async def api_scan_folder(payload: PathPayload):
+    def api_scan_folder(payload: PathPayload):
         """Scan directory path and write tree structure to userdata/tree_<id>.json + master_tree.json."""
-        folder_path = Path(payload.path.strip()).resolve()
+        raw_path = (payload.path or "").strip()
+        if not raw_path:
+            raise HTTPException(status_code=400, detail="Folder path is required")
+        try:
+            folder_path = Path(raw_path).resolve()
+        except OSError as e:
+            raise HTTPException(status_code=400, detail=f"Invalid folder path: {payload.path}") from e
         if not folder_path.exists() or not folder_path.is_dir():
             raise HTTPException(status_code=400, detail=f"Invalid folder path: {payload.path}")
 
         try:
-            tree_data = await asyncio.to_thread(scan_folder_tree, folder_path)
+            tree_data = scan_folder_tree(folder_path)
             assigned_id = save_tree_log(tree_data, payload.id)
             return {
                 "status": "ok",
                 "id": assigned_id,
-                "data": tree_data,
+                "data": load_tree_log(assigned_id),
                 "all_trees": load_all_trees(),
             }
+        except HTTPException:
+            raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Failed to scan directory: {str(e)}")
 
     @router.post("/refresh-folder")
-    async def api_refresh_folder(payload: PathPayload):
-        if not payload.id:
+    def api_refresh_folder(payload: PathPayload):
+        if not payload.id or not str(payload.id).strip():
             raise HTTPException(status_code=400, detail="Library path ID is required")
-        data = await asyncio.to_thread(refresh_folder, payload.path, payload.id)
-        return {"status": "ok", "id": str(payload.id), "data": data,
-                "last_scanned_at": load_master_tree()["last_scanned_at"]}
+        data = refresh_folder(payload.path, payload.id)
+        return {
+            "status": "ok",
+            "id": str(payload.id).strip(),
+            "data": data,
+            "last_scanned_at": data.get("last_scanned_at", 0),
+        }
 
     @router.post("/path/{path_id}/rescan")
-    async def api_rescan_path(path_id: str):
-        data = await asyncio.to_thread(rescan_path, path_id)
-        return {"status": "ok", "id": str(path_id), "data": data,
-                "last_scanned_at": load_master_tree()["last_scanned_at"]}
+    def api_rescan_path(path_id: str):
+        data = rescan_path(path_id)
+        return {
+            "status": "ok",
+            "id": str(path_id),
+            "data": data,
+            "last_scanned_at": data.get("last_scanned_at", 0),
+        }
 
     @router.get("/trees")
-    async def api_get_all_trees():
+    def api_get_all_trees():
         """Return all registered book trees and aggregated metadata."""
         data = load_all_trees()
         return {"status": "ok", "data": data}
 
     @router.get("/tree")
-    async def api_get_tree(id: Optional[str] = None, all: Optional[bool] = False):
+    def api_get_tree(id: Optional[str] = None, all: Optional[bool] = False):
         """Return tree structure. If all=true or no id, returns all trees; otherwise single tree."""
         if id and not all:
             data = load_tree_log(id)
@@ -932,15 +1329,24 @@ if router is not None:
         return {"status": "ok", "data": data}
 
     @router.post("/open-in-os")
-    async def api_open_in_os(payload: OpenPathPayload):
+    def api_open_in_os(payload: OpenPathPayload):
         """Open a directory or file in the native OS file explorer."""
-        success = await asyncio.to_thread(open_path_in_os, payload.path)
-        if not success:
+        raw_path = (payload.path or "").strip()
+        if not raw_path:
+            raise HTTPException(status_code=400, detail="Path is required")
+        try:
+            resolved = Path(raw_path).resolve()
+        except OSError as e:
+            raise HTTPException(status_code=400, detail=f"Invalid path: {e}") from e
+        if not resolved.exists() and not resolved.parent.exists():
             raise HTTPException(status_code=404, detail="Path does not exist on disk")
+        success = open_path_in_os(str(resolved))
+        if not success:
+            raise HTTPException(status_code=500, detail="Failed to launch OS file explorer")
         return {"status": "ok", "path": payload.path}
 
     @router.post("/add-to-shelf")
-    async def api_add_to_shelf(payload: AddToShelfPayload):
+    def api_add_to_shelf(payload: AddToShelfPayload):
         """1-Click Add book path to active library shelf."""
         try:
             result = add_book_to_shelf(payload.epub_path)
@@ -951,21 +1357,42 @@ if router is not None:
             raise HTTPException(status_code=500, detail=f"Failed to add book to shelf: {str(e)}")
 
     @router.get("/read-file")
-    async def api_read_file(path: str):
-        """Read a local file as response (e.g. for dropped PDF processing)."""
-        p = Path(path)
+    async def api_read_file(path: str, request: Request):
+        """Read a local dropped PDF for processing (same-origin loopback only)."""
+        host = request.url.hostname or ""
+        is_loopback = host == "localhost"
+        if not is_loopback:
+            try:
+                is_loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_loopback = False
+        if not is_loopback:
+            raise HTTPException(status_code=403, detail="Local loopback host required")
+        if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+            raise HTTPException(status_code=403, detail="Cross-site file read forbidden")
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            raise HTTPException(status_code=403, detail="Cross-origin file read forbidden")
+        if not path or not str(path).strip():
+            raise HTTPException(status_code=400, detail="File path is required")
+        try:
+            p = Path(str(path).strip()).resolve()
+        except (OSError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=f"Invalid file path: {e}") from e
+        if p.suffix.lower() != ".pdf":
+            raise HTTPException(status_code=400, detail="Only PDF files are supported")
         if not p.exists() or not p.is_file():
             raise HTTPException(status_code=404, detail="File not found")
         from fastapi.responses import FileResponse
-        return FileResponse(str(p))
+        return FileResponse(str(p), media_type="application/pdf")
 
     @router.get("/columepx")
-    async def api_get_columepx():
+    def api_get_columepx():
         """Return stored column pixel widths from userdata/log/columepx.json."""
         return read_columepx()
 
     @router.post("/columepx")
-    async def api_save_columepx(payload: ColumnUpdateRequest):
+    def api_save_columepx(payload: ColumnUpdateRequest):
         """Update column pixel widths for a view and persist to disk."""
         data = save_columepx_data(payload.view, payload.widths)
         return {"status": "ok", "data": data}

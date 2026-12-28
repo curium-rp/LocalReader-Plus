@@ -1,42 +1,45 @@
 """
-In-Memory EPUB Data Interception Manager (memories.py)
-------------------------------------------------------
-Intercepts raw data coming from the native C++ peeker binary, manages the
-3-Tier Hybrid Memory Model, runs in-memory DOM normalization (Ruby protection,
-formatting markers, scene breaks, footnote callout linking, scoped block IDs),
-and saves ONLY lightweight book sidecars (userdata/library/<doc_id>/info.json).
+In-Memory EPUB Data Interception Manager (`memories.py`)
+--------------------------------------------------------
+Bridges the native C++ `zipstream` library, the 3-Tier Hybrid Memory Model,
+the DOM-first EPUB Parser v2 (`app/parser/`), and lightweight per-book sidecars
+(`userdata/library/<doc_id>/info.json` + `progress.db`).
 
-Key 
-- ZERO images written to disk (all images stream on-demand via Tier 3).
-- ZERO monolithic content.json written to disk.
-- Pure in-memory chapter rendering and text buffering (Tier 1 & Tier 2).
+Key guarantees:
+- ZERO images or HTML chapters written to disk for peek EPUBs.
+- All EPUB DOM parsing / CSS analysis / scene breaks / TOC / footnotes live in `app/parser/`.
+- Public lock-encapsulated methods on `HybridMemoryManager` (no private `_lock` reach-ins).
+- Unified `finalize_book_session()` shared by Tier 2 worker and `synthesize_full_content()`.
 """
+from __future__ import annotations
 
-import os
-import re
-import time
+import copy
+import ctypes
 import json
-import uuid
-import html
+import os
+import platform
 import posixpath
-import urllib.parse
-import threading
+import re
 import shutil
+import struct
+import threading
+import time
+import urllib.parse
+import uuid
 from pathlib import Path
-from typing import Optional, Dict, List, Any, Tuple, Set
+from typing import Any, Dict, List, Optional, Tuple
 
-from selectolax.lexbor import LexborHTMLParser as HTMLParser, LexborNode as Node
-
-# Import shared application paths and utilities
+# Shared application paths and utilities
 try:
-    from ..config import library_dir, library_file, metadata_dir, content_dir
-    from ..utils import safe_save_json, save_json_rotate_old
+    from ..config import content_dir, library_dir, library_file, metadata_dir
+    from ..utils import safe_save_json
 except (ImportError, ValueError):
     userdata_dir = Path(__file__).resolve().parent.parent.parent / "userdata"
     metadata_dir = userdata_dir / "metadata"
     library_dir = userdata_dir / "library"
     content_dir = userdata_dir / "content"
     library_file = userdata_dir / "library.json"
+
     def safe_save_json(path, data, indent=2):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -51,110 +54,79 @@ except (ImportError, ValueError):
                     tmp.unlink()
                 except OSError:
                     pass
-    def save_json_rotate_old(path, data, indent=2):
-        path = Path(path)
-        old_path = Path(str(path) + ".old")
-        if path.exists():
-            try:
-                import shutil
-                shutil.copy2(path, old_path)
-            except OSError:
-                pass
-        safe_save_json(path, data, indent=indent)
 
-# Import pure normalizer functions
+# EPUB Parser v2 package (`dist/app/parser/`)
 try:
-    from .html_normalizer import (
-        _normalize_epub_html,
-        pre_parse_clean,
-        force_formatting_markers,
-        restore_inline_markers,
-        escape_search_query,
-        html_to_search_text,
-        first_css_url,
-        epub_image_html,
-        scene_break_open_tag,
-        sandwich_allows_scene_break,
-        strip_scene_break_inner_wrappers,
-        climb_empty_ornament_wrapper,
-        ornament_scene_break_open_tag,
-        _drop_scene_break_target_ids,
-        nodes_in_document_order,
-        find_parent,
-        replace_with_html,
-        safe_unwrap,
-        html_has_narrative_besides_media,
-        HEADING_TAGS,
-        CSS_ORNAMENT_KEYWORDS,
-        ORNAMENT_KEYWORDS,
-        clean_scene_break_contents,
-        apply_image_loading,
-    )
-    from .epub_normalizer import (
-        assign_epub_block_ids,
-        assign_toc_target_ids,
-        parse_epub_toc,
-        build_toc_normalizer_inputs,
+    from ..parser import (
+        BookStyleSheet,
+        ChapterContext,
+        EMPTY_STYLESHEET,
+        REFN_VERSION,
+        analyze_book,
+        apply_book_passes,
+        compact_empty_reader_pages_in_memory,
+        decode_xhtml,
+        document_name,
         ensure_toc_normalizer_inputs,
-    )
-    from .smart_content_detector import detect_strict_scene_break
-    from .refn_normalizer import (
-        REFN_VERSION, analyze_book, apply_ops, document_name, is_definition, lookup_note, note_index,
-        remap_note_pages,
+        extract_footnote_html,
+        filter_reader_spine,
+        lookup_note,
+        norm_epub_path,
+        note_index,
+        parse_epub_toc,
+        pre_parse_clean,
+        remap_page_index,
+        run_chapter_pipeline,
+        search_pages_text,
+        stamp_peek_toc_targets,
     )
 except (ImportError, ValueError):
-    from html_normalizer import (
-        _normalize_epub_html,
-        pre_parse_clean,
-        force_formatting_markers,
-        restore_inline_markers,
-        escape_search_query,
-        html_to_search_text,
-        first_css_url,
-        epub_image_html,
-        scene_break_open_tag,
-        sandwich_allows_scene_break,
-        strip_scene_break_inner_wrappers,
-        climb_empty_ornament_wrapper,
-        ornament_scene_break_open_tag,
-        _drop_scene_break_target_ids,
-        nodes_in_document_order,
-        find_parent,
-        replace_with_html,
-        safe_unwrap,
-        html_has_narrative_besides_media,
-        HEADING_TAGS,
-        CSS_ORNAMENT_KEYWORDS,
-        ORNAMENT_KEYWORDS,
-        clean_scene_break_contents,
-        apply_image_loading,
-    )
-    from epub_normalizer import (
-        assign_epub_block_ids,
-        assign_toc_target_ids,
-        parse_epub_toc,
-        build_toc_normalizer_inputs,
+    from parser import (  # type: ignore[no-redef]
+        BookStyleSheet,
+        ChapterContext,
+        EMPTY_STYLESHEET,
+        REFN_VERSION,
+        analyze_book,
+        apply_book_passes,
+        compact_empty_reader_pages_in_memory,
+        decode_xhtml,
+        document_name,
         ensure_toc_normalizer_inputs,
-    )
-    from smart_content_detector import detect_strict_scene_break
-    from refn_normalizer import (
-        REFN_VERSION, analyze_book, apply_ops, document_name, is_definition, lookup_note, note_index,
-        remap_note_pages,
+        extract_footnote_html,
+        filter_reader_spine,
+        lookup_note,
+        norm_epub_path,
+        note_index,
+        parse_epub_toc,
+        pre_parse_clean,
+        remap_page_index,
+        run_chapter_pipeline,
+        search_pages_text,
+        stamp_peek_toc_targets,
     )
 
+
+# Per-book SQLite progress & camera layer (`dist/app/logic/progress_db.py`)
+try:
+    from . import progress_db
+except (ImportError, ValueError):
+    import progress_db  # type: ignore[no-redef]
+
+
 # ---------------------------------------------------------------------------
-# Native Engine Bridge (in-process shared library)
+# Native Engine Bridge (in-process C++ zipstream shared library)
 # ---------------------------------------------------------------------------
-import platform
-import ctypes
-import struct
+
+class ZipStreamNotFoundError(RuntimeError):
+    """Raised when `zipstream_single` reports entry not found (`rc == 3`)."""
+
 
 _peeker_lib = None
 _peeker_lock = threading.Lock()
 
 
 def get_engine_binary() -> Path:
-    """Resolves the compiled native zipstream library for the host OS and architecture."""
+    """Resolve the compiled native zipstream library for the host OS and architecture."""
     engine_dir = Path(__file__).resolve().parent.parent / "engine"
     system = platform.system().lower()
     machine = platform.machine().lower()
@@ -215,11 +187,13 @@ def _load_peeker_lib():
 
 
 def _path_utf8(epub_path: Path | str) -> bytes:
-    return os.fspath(epub_path).encode("utf-8")
+    if os.name == "nt":
+        return os.fspath(epub_path).encode("utf-8")
+    return os.fsencode(epub_path)
 
 
 def source_epub_is_present(epub_path: Path | str | None) -> bool:
-    """True when the bound .epub still exists as a file at the stored path."""
+    """True when the bound `.epub` still exists as a file at the stored path."""
     if not epub_path:
         return False
     try:
@@ -229,7 +203,7 @@ def source_epub_is_present(epub_path: Path | str | None) -> bool:
 
 
 def source_epub_mtime(epub_path: Path | str | None) -> int:
-    """Integer Unix mtime of the bound .epub, or 0 if the file is missing."""
+    """Integer Unix mtime of the bound `.epub`, or 0 if missing."""
     if not source_epub_is_present(epub_path):
         return 0
     try:
@@ -239,7 +213,7 @@ def source_epub_mtime(epub_path: Path | str | None) -> int:
 
 
 def source_epub_was_replaced(meta: Optional[Dict[str, Any]]) -> bool:
-    """True when the .epub mtime no longer matches info.json created_at."""
+    """True when the `.epub` mtime no longer matches `info.json` `created_at`."""
     if not meta:
         return False
     mtime = source_epub_mtime(meta.get("source_path") or meta.get("path"))
@@ -257,6 +231,8 @@ def _peeker_call(fn, *args) -> bytes:
         if rc != 0:
             if out.value:
                 lib.zipstream_free(out)
+            if rc == 3:
+                raise ZipStreamNotFoundError("zipstream entry not found (rc=3)")
             raise RuntimeError(f"zipstream returned {rc}")
         try:
             return ctypes.string_at(out, n.value) if n.value else b""
@@ -266,27 +242,37 @@ def _peeker_call(fn, *args) -> bytes:
 
 
 def _raw_for_href(raw_htmls: Optional[Dict[str, bytes]], href: str) -> Optional[bytes]:
-    """Resolve a spine href against a streamed HTML map, including basename fallback."""
+    """Resolve spine href against streamed HTML map: exact -> CI norm path -> unique basename."""
     if not raw_htmls or not href:
         return None
-    raw = raw_htmls.get(href)
-    if raw:
-        return raw
-    base = posixpath.basename(href).lower()
-    for key, value in raw_htmls.items():
-        if posixpath.basename(key).lower() == base:
-            return value
+    if href in raw_htmls:
+        return raw_htmls[href]
+
+    target_norm = norm_epub_path(href)
+    if target_norm:
+        for key, value in raw_htmls.items():
+            if norm_epub_path(key) == target_norm:
+                return value
+
+    base = posixpath.basename(target_norm or href).lower()
+    if base:
+        base_hits = [
+            value for key, value in raw_htmls.items()
+            if posixpath.basename(norm_epub_path(key) or key).lower() == base
+        ]
+        if len(base_hits) == 1:
+            return base_hits[0]
     return None
 
 
 def call_peeker_manifest(epub_path: Path | str) -> Dict[str, Any]:
-    """Calls peeker_manifest and returns the parsed JSON file inventory."""
+    """Call `zipstream_manifest` and return the parsed JSON file inventory."""
     raw = _peeker_call(_load_peeker_lib().zipstream_manifest, _path_utf8(epub_path))
     return json.loads(raw.decode("utf-8"))
 
 
 def call_peeker_single(epub_path: Path | str, inner_path: str) -> bytes:
-    """Calls peeker_single and returns raw uncompressed bytes."""
+    """Call `zipstream_single` and return raw uncompressed bytes."""
     return _peeker_call(
         _load_peeker_lib().zipstream_single,
         _path_utf8(epub_path),
@@ -295,10 +281,7 @@ def call_peeker_single(epub_path: Path | str, inner_path: str) -> bytes:
 
 
 def call_peeker_stream_html(epub_path: Path | str) -> Dict[str, bytes]:
-    """
-    Calls peeker_stream_html and parses the framed binary stream.
-    Format: [uint32_t name_len][name string][uint32_t data_len][decompressed bytes]
-    """
+    """Call `zipstream_stream_html` and unpack `[u32 name_len][name][u32 data_len][data]` frames."""
     raw = _peeker_call(_load_peeker_lib().zipstream_stream_html, _path_utf8(epub_path))
     chapters: Dict[str, bytes] = {}
     offset = 0
@@ -309,7 +292,7 @@ def call_peeker_stream_html(epub_path: Path | str) -> Dict[str, bytes]:
         offset += 4
         if offset + name_len > raw_len:
             break
-        name = raw[offset:offset + name_len].decode("utf-8", errors="ignore")
+        name = raw[offset : offset + name_len].decode("utf-8", errors="replace")
         offset += name_len
         if offset + 4 > raw_len:
             break
@@ -317,7 +300,7 @@ def call_peeker_stream_html(epub_path: Path | str) -> Dict[str, bytes]:
         offset += 4
         if offset + data_len > raw_len:
             break
-        data = raw[offset:offset + data_len]
+        data = raw[offset : offset + data_len]
         offset += data_len
         chapters[name] = data
 
@@ -325,13 +308,28 @@ def call_peeker_stream_html(epub_path: Path | str) -> Dict[str, bytes]:
 
 
 # ---------------------------------------------------------------------------
-# Scene Break & Image Tag Interception
+# Image Map & Path Resolution Helpers
 # ---------------------------------------------------------------------------
+
 def sanitize_image_id(filename: str) -> str:
-    """Creates a clean URL-safe image ID without extension collisions."""
+    """Create a clean URL-safe image ID without extension collisions."""
     clean = posixpath.basename(filename).split("?")[0].split("#")[0]
     safe = re.sub(r'[\\/*?:"<>|]', "", clean.replace("/", "_").replace("\\", "_"))
     return safe or f"img_{uuid.uuid4().hex[:8]}.jpg"
+
+
+def unique_image_map_id(image_map: Dict[str, str], zip_path: str) -> str:
+    safe_name = sanitize_image_id(zip_path)
+    existing = image_map.get(safe_name)
+    if existing in (None, zip_path):
+        return safe_name
+    stem, ext = posixpath.splitext(safe_name)
+    n = 2
+    candidate = f"{stem}_{n}{ext}"
+    while candidate in image_map and image_map[candidate] != zip_path:
+        n += 1
+        candidate = f"{stem}_{n}{ext}"
+    return candidate
 
 
 def resolve_image_map_entry(
@@ -342,15 +340,17 @@ def resolve_image_map_entry(
     clean = urllib.parse.unquote(str(needle or "")).strip().replace("\\", "/")
     if not clean or not image_map:
         return None
-    if clean in image_map:
-        return clean, image_map[clean]
+    items = list(image_map.items())
+    snapshot = dict(items)
+    if clean in snapshot:
+        return clean, snapshot[clean]
 
     lower = clean.lower().lstrip("/")
     lower_base = posixpath.basename(lower)
 
     id_hits: List[str] = []
     path_hits: List[str] = []
-    for img_id, zip_path in image_map.items():
+    for img_id, zip_path in items:
         z_norm = str(zip_path or "").replace("\\", "/").lower().lstrip("/")
         if img_id.lower() == lower:
             id_hits.append(img_id)
@@ -359,13 +359,13 @@ def resolve_image_map_entry(
 
     if len(id_hits) == 1:
         k = id_hits[0]
-        return k, image_map[k]
+        return k, snapshot[k]
     if len(path_hits) == 1:
         k = path_hits[0]
-        return k, image_map[k]
+        return k, snapshot[k]
 
     base_ids: List[str] = []
-    for img_id, zip_path in image_map.items():
+    for img_id, zip_path in items:
         z_base = posixpath.basename(str(zip_path or "").replace("\\", "/")).lower()
         k_base = posixpath.basename(img_id).lower()
         if z_base == lower_base or k_base == lower_base:
@@ -373,7 +373,7 @@ def resolve_image_map_entry(
     unique_ids = list(dict.fromkeys(base_ids))
     if len(unique_ids) == 1:
         k = unique_ids[0]
-        return k, image_map[k]
+        return k, snapshot[k]
     return None
 
 
@@ -397,103 +397,11 @@ def resolve_map_key(keys, needle: str) -> Optional[str]:
     return None
 
 
-_NARRATIVE_CHARS = re.compile(
-    r"[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]"
-)
-
-
-_MEDIA_TAG_RE = re.compile(r"<(?:img|image|svg|picture|video|canvas)\b", re.I)
-_RESOURCE_ATTR_RE = re.compile(
-    r"""(?:xlink:href|href|srcset|src)\s*=\s*(["'])(.*?)\1""",
-    re.I | re.S,
-)
-
-
-def _strip_resource_ref(raw: str) -> str:
-    text = urllib.parse.unquote(str(raw or "")).strip()
-    if text.lower().startswith("url(") and text.endswith(")"):
-        text = text[4:-1].strip().strip("\"'")
-    if "," in text and " " in text:
-        text = text.split(",")[0].strip().split()[0]
-    return text.split("#")[0].split("?")[0].strip()
-
-
-def image_src_from_node(node: Optional[Node]) -> str:
-    """Read img/image href even when lexbor drops namespaced xlink:href."""
-    if node is None:
-        return ""
-    attrs = node.attributes or {}
-    for key in ("src", "xlink:href", "href", "srcset"):
-        cleaned = _strip_resource_ref(attrs.get(key) or "")
-        if cleaned:
-            return cleaned
-    for key, value in attrs.items():
-        lower = str(key or "").lower().replace("{http://www.w3.org/1999/xlink}", "xlink:")
-        if not any(token in lower for token in ("href", "src")):
-            continue
-        cleaned = _strip_resource_ref(value or "")
-        if cleaned:
-            return cleaned
-    html_frag = (node.html or "") + " "
-    parent = find_parent(node, ("svg", "picture"))
-    if parent is not None:
-        html_frag += parent.html or ""
-    for match in _RESOURCE_ATTR_RE.finditer(html_frag):
-        cleaned = _strip_resource_ref(match.group(2) or "")
-        if cleaned and not cleaned.startswith(("#", "data:")):
-            return cleaned
-    return ""
-
-
-def raw_chapter_worth_keeping(raw: Optional[bytes]) -> bool:
-    """Keep spine HTML that still has media or readable text (drop blank verso pages)."""
-    if not raw:
-        return False
-    text = raw.decode("utf-8", errors="ignore")
-    if _MEDIA_TAG_RE.search(text) or re.search(r"<s\b", text, re.I) or re.search(r"<h[1-6]\b", text, re.I):
-        return True
-    stripped = re.sub(r"<script\b[^>]*>.*?</script>", " ", text, flags=re.I | re.S)
-    stripped = re.sub(r"<style\b[^>]*>.*?</style>", " ", stripped, flags=re.I | re.S)
-    stripped = re.sub(r"<[^>]+>", " ", stripped)
-    leftover = re.sub(r"[\s\xa0]+", " ", stripped).strip()
-    return bool(leftover and _NARRATIVE_CHARS.search(leftover))
-
-
-def page_html_has_reader_content(page_html: str) -> bool:
-    """Same keep-gate as the unzip importer: skip empty <body></body> pages."""
-    if not page_html:
-        return False
-    if re.search(r"""id=["']s_\d+""", page_html) or "<img" in page_html or "<image" in page_html or "<s>" in page_html:
-        return True
-    residual_tree = HTMLParser(page_html)
-    residual_target = residual_tree.body or residual_tree.root
-    residual_text = (
-        residual_target.text(separator=" ", strip=True) if residual_target is not None else ""
-    )
-    return bool(residual_text and _NARRATIVE_CHARS.search(residual_text))
-
-
-def filter_reader_spine(spine: List[str], htmls: Dict[str, bytes]) -> List[str]:
-    """Drop blank insert/verso XHTML that would serialize as <body></body>."""
-    kept = [href for href in spine if raw_chapter_worth_keeping(_raw_for_href(htmls, href))]
-    return kept or list(spine)
-
-
-def unique_image_map_id(image_map: Dict[str, str], zip_path: str) -> str:
-    safe_name = sanitize_image_id(zip_path)
-    existing = image_map.get(safe_name)
-    if existing in (None, zip_path):
-        return safe_name
-    stem, ext = posixpath.splitext(safe_name)
-    n = 2
-    candidate = f"{stem}_{n}{ext}"
-    while candidate in image_map and image_map[candidate] != zip_path:
-        n += 1
-        candidate = f"{stem}_{n}{ext}"
-    return candidate
-
-
-def _spine_next_has_header(spine: List[str], idx: int, raw_htmls: Optional[Dict[str, bytes]]) -> bool:
+def _spine_next_has_header(
+    spine: List[str],
+    idx: int,
+    raw_htmls: Optional[Dict[str, bytes]],
+) -> bool:
     if not raw_htmls:
         return False
     for lookahead in range(1, 4):
@@ -509,182 +417,79 @@ def _spine_next_has_header(spine: List[str], idx: int, raw_htmls: Optional[Dict[
     return False
 
 
-def _remap_page_index(old: int, spine_to_page: Dict[int, int], kept: List[int]) -> int:
-    if old in spine_to_page:
-        return spine_to_page[old]
-    if old < 0 or not kept:
-        return old
-    for spine_idx in kept:
-        if spine_idx >= old:
-            return spine_to_page[spine_idx]
-    return spine_to_page[kept[-1]]
+def _spine_page_index(spine: Optional[List[str]], href_or_file: str) -> int:
+    """Resolve href/file to spine index: exact normalized path first, then basename fallback."""
+    if not href_or_file or not spine:
+        return -1
+    target_norm = norm_epub_path(href_or_file)
+    if target_norm:
+        for idx, item in enumerate(spine):
+            if norm_epub_path(item) == target_norm:
+                return idx
+    base = posixpath.basename(target_norm or str(href_or_file)).lower()
+    if not base:
+        return -1
+    for idx, item in enumerate(spine):
+        if posixpath.basename(norm_epub_path(item) or item).lower() == base:
+            return idx
+    return -1
 
 
-def compact_empty_reader_pages(meta: dict, session: Dict[str, Any]) -> bool:
-    """Drop post-pipeline empty bodies and remap toc/footnote/image indices."""
-    spine = list(meta.get("spine") or [])
-    chapters = session.get("chapters") or {}
-    if not spine:
-        return False
-    kept: List[int] = []
-    for idx, _href in enumerate(spine):
-        html = chapters.get(idx)
-        if html is None or page_html_has_reader_content(html):
-            kept.append(idx)
-    if not kept or len(kept) == len(spine):
-        return False
-
-    spine_to_page = {old: new for new, old in enumerate(kept)}
-    meta["spine"] = [spine[i] for i in kept]
-    session["chapters"] = {
-        new: chapters[old] for new, old in enumerate(kept) if old in chapters
-    }
-    old_images = meta.get("chapter_images") or {}
-    meta["chapter_images"] = {
-        str(new): old_images.get(str(old), []) for new, old in enumerate(kept)
-    }
-    for entry in meta.get("toc_map") or []:
-        if not isinstance(entry, dict):
-            continue
+def load_master_css(epub_path: Optional[str], css_names: Optional[List[str]]) -> str:
+    if not epub_path or not css_names:
+        return ""
+    parts: List[str] = []
+    for name in css_names:
         try:
-            old = int(entry.get("page_index", -1))
-        except (TypeError, ValueError):
+            raw = call_peeker_single(epub_path, name)
+            parts.append(decode_xhtml(raw))
+        except Exception:
             continue
-        if old >= 0:
-            entry["page_index"] = _remap_page_index(old, spine_to_page, kept)
-    remap_note_pages(meta.get("footnotes"), lambda old: _remap_page_index(old, spine_to_page, kept))
-    meta["total_pages"] = len(meta["spine"])
-    meta["totalPages"] = len(meta["spine"])
-    titles, rich = build_toc_normalizer_inputs(meta.get("toc_map") or [], meta["spine"])
-    meta["known_toc_titles"] = sorted(titles)
-    meta["rich_toc_map"] = rich
-    doc_id = str(meta.get("id") or "")
-    if doc_id:
-        prev = load_book_progress(doc_id)
-        if prev:
-            try:
-                old_page = int(prev.get("currentPage", 0) or 0)
-            except (TypeError, ValueError):
-                old_page = 0
-            if old_page >= 0:
-                prev["currentPage"] = _remap_page_index(old_page, spine_to_page, kept)
-                try:
-                    save_book_progress(doc_id, prev, rotate_old=False)
-                except Exception:
-                    pass
-    session["meta"] = meta
-    return True
-
-
-def intercept_image_tags(tree: HTMLParser, chapter_href: str, meta: dict) -> List[Tuple[str, str]]:
-    """
-    Intercepts and normalizes <img src> and <image href> tags in memory:
-    1. Clears wrapping <svg>, <picture>, or dead <a> tags out.
-    2. Converts SVG <image> elements into clean HTML <img> tags with class='epub-image'.
-    3. Wraps with loading='lazy' for standalone single-image pages and loading='eager' for mixed/scene-break pages.
-    4. Rewrites src to /api/library/image/{doc_id}/{image_id}.
-    5. Returns list of (image_id, zip_path) so image bytes can be loaded into RAM.
-    """
-    doc_id = meta["id"]
-    image_map = meta.setdefault("image_map", {})
-    html_dir = posixpath.dirname(chapter_href)
-
-    chapter_root = tree.body or tree.root
-    chapter_markup = (chapter_root.html if chapter_root is not None else tree.html) or ""
-    chapter_mixed = html_has_narrative_besides_media(chapter_markup)
-    all_imgs = list(tree.css("img, image"))
-    is_standalone = (not chapter_mixed) and (len(all_imgs) == 1)
-    default_loading = "lazy" if is_standalone else "eager"
-
-    chapter_images: List[Tuple[str, str]] = []
-
-    for img in all_imgs:
-        if img.parent is None:
-            continue
-        src = image_src_from_node(img)
-        if not src:
-            # Leave publisher markup in place; never wipe a full-page SVG insert.
-            continue
-
-        clean_src = _strip_resource_ref(src)
-        if clean_src.startswith("/"):
-            resolved_path = posixpath.normpath(clean_src).lstrip("/")
-        else:
-            resolved_path = posixpath.normpath(posixpath.join(html_dir, clean_src)).lstrip("/")
-
-        matched = resolve_image_map_entry(image_map, resolved_path)
-        if not matched:
-            matched = resolve_image_map_entry(image_map, posixpath.basename(resolved_path))
-        if matched:
-            matched_id, zip_path = matched
-        else:
-            matched_id = unique_image_map_id(image_map, resolved_path)
-            zip_path = resolved_path
-            image_map[matched_id] = zip_path
-
-        chapter_images.append((matched_id, zip_path))
-        stream_url = f"/api/library/image/{doc_id}/{urllib.parse.quote(matched_id)}"
-
-        in_s = find_parent(img, "s") is not None
-        item_loading = "eager" if in_s else default_loading
-
-        clean_img_html = f'<img src="{stream_url}" class="epub-image" loading="{item_loading}" alt="Illustration">'
-
-        svg_parent = find_parent(img, ("svg", "picture"))
-        if svg_parent:
-            replace_with_html(svg_parent, clean_img_html)
-        elif img.tag == "image":
-            replace_with_html(img, clean_img_html)
-        else:
-            img.attrs["src"] = stream_url
-            img.attrs["class"] = "epub-image"
-            img.attrs["loading"] = item_loading
-            img.attrs["alt"] = "Illustration"
-            for attr_name in list((img.attributes or {}).keys()):
-                lower = str(attr_name).lower()
-                if lower in ("xlink:href", "href", "srcset", "viewbox", "preserveaspectratio") or "href" in lower:
-                    try:
-                        del img.attrs[attr_name]
-                    except Exception:
-                        pass
-
-            anchor_parent = find_parent(img, "a")
-            if anchor_parent and anchor_parent.parent:
-                a_href = (anchor_parent.attributes.get("href") or "").lower()
-                if any(a_href.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg")):
-                    safe_unwrap(anchor_parent)
-
-    return chapter_images
-
-
-def intercept_scene_breaks(tree: HTMLParser) -> None:
-    """Converts asterisks/ornament paragraphs to <s> scene breaks in memory."""
-    for p in list(tree.css("p, div")):
-        if p.parent is None or p.css_first("img, svg, picture"):
-            continue
-        text = p.text(strip=True)
-        if not text or len(text) > 30:
-            continue
-        if detect_strict_scene_break(text, allow_breaks_flag=True):
-            replace_with_html(p, f"<s>{html.escape(text)}</s>")
+    return "\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
 # 3-Tier Hybrid Memory Model Implementation
 # ---------------------------------------------------------------------------
+
 class HybridMemoryManager:
     """
     Manages in-memory book state across three performance tiers:
-    - Tier 1: Instant Peek of the requested chapter (< 0.2ms).
-    - Tier 2: Background RAM text buffer for all chapters (~2ms, ~1MB RAM).
-              Enables instant global search and instant cross-chapter footnote jumps.
-    - Tier 3: On-demand media stream straight from EPUB container (zero disk footprint).
+    - Tier 1: Instant peek of the requested chapter (< 1 ms).
+    - Tier 2: Background RAM text buffer for all chapters.
+    - Tier 3: On-demand image stream straight from the EPUB container.
+
+    All locking is encapsulated here so routers (`redirect.py`) never reach into `_lock`.
     """
 
-    def __init__(self):
+    MAX_ACTIVE_SESSIONS = 4
+
+    def __init__(self) -> None:
         self._lock = threading.RLock()
-        # { doc_id: { "meta": dict, "chapters": { idx: str }, "status": str, "timestamp": float } }
         self._active_sessions: Dict[str, Dict[str, Any]] = {}
+        self._doc_build_locks: Dict[str, threading.Lock] = {}
+
+    def get_doc_build_lock(self, doc_id: str) -> threading.Lock:
+        """Per-book lock serializing concurrent first-open `intercept_manifest` calls."""
+        with self._lock:
+            lock = self._doc_build_locks.get(doc_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._doc_build_locks[doc_id] = lock
+            return lock
+
+    def _evict_inactive_sessions_locked(self, keep_doc_id: str) -> None:
+        if len(self._active_sessions) <= self.MAX_ACTIVE_SESSIONS:
+            return
+        candidates = [
+            (s.get("timestamp", 0.0), did)
+            for did, s in self._active_sessions.items()
+            if did != keep_doc_id and s.get("status") != "buffering"
+        ]
+        candidates.sort()
+        while len(self._active_sessions) > self.MAX_ACTIVE_SESSIONS and candidates:
+            _, victim = candidates.pop(0)
+            self._active_sessions.pop(victim, None)
 
     def has_session(self, doc_id: str) -> bool:
         with self._lock:
@@ -693,9 +498,58 @@ class HybridMemoryManager:
     def get_session(self, doc_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             session = self._active_sessions.get(doc_id)
-            if session:
+            if session is not None:
                 session["timestamp"] = time.time()
             return session
+
+    def get_session_meta(self, doc_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            session = self._active_sessions.get(doc_id)
+            if not session:
+                return None
+            session["timestamp"] = time.time()
+            return session.get("meta")
+
+    def get_public_meta(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            return public_book_meta(meta)
+
+    def get_chapter_state(
+        self,
+        doc_id: str,
+        meta: Dict[str, Any],
+        index: int,
+    ) -> Tuple[int, Optional[str], Optional[str]]:
+        """Return `(spine_len, chapter_href, cached_html)` atomically."""
+        with self._lock:
+            spine = list(meta.get("spine", []) or [])
+            session = self._active_sessions.get(doc_id)
+            cached_html = session["chapters"].get(index) if session else None
+        href = spine[index] if 0 <= index < len(spine) else None
+        return len(spine), href, cached_html
+
+    def get_chapter_images(self, meta: Dict[str, Any], index: int) -> List[str]:
+        with self._lock:
+            return list((meta.get("chapter_images") or {}).get(str(index), []))
+
+    def resolve_book_image(
+        self,
+        meta: Dict[str, Any],
+        image_id: str,
+    ) -> Optional[Tuple[str, str]]:
+        with self._lock:
+            image_map = dict(meta.get("image_map") or {})
+        return resolve_image_map_entry(image_map, image_id)
+
+    def is_buffer_complete(self, doc_id: str, meta: Dict[str, Any]) -> bool:
+        with self._lock:
+            session = self._active_sessions.get(doc_id)
+            if not session:
+                return False
+            spine_len = len(meta.get("spine") or [])
+            buffered = len(session.get("chapters") or {})
+            status = session.get("status")
+        return status == "complete" and (not spine_len or buffered >= spine_len)
 
     def register_session(self, doc_id: str, meta: dict) -> Dict[str, Any]:
         with self._lock:
@@ -703,23 +557,131 @@ class HybridMemoryManager:
                 "doc_id": doc_id,
                 "meta": meta,
                 "chapters": {},        # { chapter_index: cleaned_html }
-                "sentences": {},       # { chapter_index: [sentence_list] }
-                "images": {},          # { image_id: raw_bytes } in RAM
-                "raw_htmls": {},       # streamed decompressed chapter bytes (pre-normalize)
+                "images": {},          # { matched_image_id: raw_bytes }
+                "raw_htmls": {},       # streamed decompressed chapter bytes
                 "status": "ready",     # "ready" -> "buffering" -> "complete"
                 "filled_event": threading.Event(),
+                "passes_lock": threading.Lock(),
                 "timestamp": time.time(),
                 "saved_info": book_info_fingerprint(meta) if meta else "",
+                "stylesheet": None,
+                "inline_css_chunks": [],
+                "inline_css_seen": set(),
+                "note_index_key": None,
+                "note_index": None,
             }
             self._active_sessions[doc_id] = session
+            self._evict_inactive_sessions_locked(doc_id)
             return session
+
+    def attach_meta(self, doc_id: str, meta: dict) -> Dict[str, Any]:
+        """Populate meta onto an existing empty-meta session, or replace a stale session."""
+        with self._lock:
+            session = self._active_sessions.get(doc_id)
+            if session is None:
+                return self.register_session(doc_id, meta)
+            existing_meta = session.get("meta")
+            if not existing_meta:
+                session["meta"] = meta
+                session["saved_info"] = book_info_fingerprint(meta) if meta else ""
+            elif (
+                meta
+                and (
+                    existing_meta.get("created_at") != meta.get("created_at")
+                    or source_epub_was_replaced(existing_meta)
+                )
+            ):
+                return self.register_session(doc_id, meta)
+            session["timestamp"] = time.time()
+            return session
+
+    def record_chapter_css(self, session: Optional[Dict[str, Any]], inline_css: str) -> None:
+        """Record per-chapter inline `<style>` text so whole-book CSS ornament passes see it."""
+        if session is None or not inline_css or not inline_css.strip():
+            return
+        with self._lock:
+            seen = session.setdefault("inline_css_seen", set())
+            if inline_css not in seen:
+                seen.add(inline_css)
+                session.setdefault("inline_css_chunks", []).append(inline_css)
+
+    def get_passes_lock(self, session: Dict[str, Any]) -> threading.Lock:
+        with self._lock:
+            lock = session.get("passes_lock")
+            if lock is None:
+                lock = threading.Lock()
+                session["passes_lock"] = lock
+            return lock
+
+    def get_or_build_stylesheet(
+        self,
+        meta: dict,
+        session: Optional[Dict[str, Any]] = None,
+    ) -> BookStyleSheet:
+        """Load & parse EPUB CSS into `BookStyleSheet` once per book session."""
+        if session is None:
+            doc_id = str(meta.get("id") or "")
+            if doc_id:
+                session = self.get_session(doc_id)
+
+        if session is not None:
+            with self._lock:
+                cached = session.get("stylesheet")
+                if cached is not None:
+                    return cached
+
+        with self._lock:
+            epub_path = meta.get("source_path") or meta.get("path")
+            css_names = list(meta.get("css") or [])
+
+        master_css = load_master_css(epub_path, css_names)
+        sheet = BookStyleSheet.parse(master_css) if master_css else EMPTY_STYLESHEET
+        if session is not None:
+            with self._lock:
+                if session.get("stylesheet") is None:
+                    session["stylesheet"] = sheet
+                return session["stylesheet"]
+        return sheet
+
+    def get_or_build_note_index(
+        self,
+        doc_id: str,
+        footnotes: Optional[Dict[str, Any]],
+        spine: List[str],
+    ) -> Dict[str, int]:
+        """Cache `note_index(footnotes, spine)` per session instead of rebuilding on every click."""
+        notes_count = len((footnotes or {}).get("notes") or [])
+        key = (len(spine), notes_count, spine[0] if spine else "", spine[-1] if spine else "")
+        session = self.get_session(doc_id)
+        if session is not None:
+            with self._lock:
+                if session.get("note_index_key") == key and session.get("note_index") is not None:
+                    return session["note_index"]
+        built = note_index(footnotes, spine)
+        if session is not None:
+            with self._lock:
+                session["note_index_key"] = key
+                session["note_index"] = built
+        return built
 
     def drop_session(self, doc_id: str) -> None:
         with self._lock:
             self._active_sessions.pop(doc_id, None)
+            self._doc_build_locks.pop(doc_id, None)
+
+    def get_cached_image_exact(self, doc_id: str, matched_id: str) -> Optional[bytes]:
+        """Exact RAM cache lookup by resolved `matched_id` (no cross-basename collisions)."""
+        clean = urllib.parse.unquote(str(matched_id or "")).strip()
+        if not clean:
+            return None
+        with self._lock:
+            session = self._active_sessions.get(doc_id)
+            if not session or "images" not in session:
+                return None
+            return session["images"].get(clean)
 
     def get_cached_image(self, doc_id: str, image_id: str) -> Optional[bytes]:
-        """Retrieves decompressed image bytes directly from RAM if buffered."""
+        """Retrieve cached image bytes (exact match first, then unique-key fallback)."""
         with self._lock:
             session = self._active_sessions.get(doc_id)
             if not session or "images" not in session:
@@ -734,7 +696,7 @@ class HybridMemoryManager:
         return None
 
     def cache_image(self, doc_id: str, image_id: str, data: bytes) -> None:
-        """Caches decompressed image bytes in RAM (bounded to prevent runaway memory)."""
+        """Cache decompressed image bytes in RAM (bounded LRU/FIFO at 100 entries)."""
         with self._lock:
             session = self._active_sessions.get(doc_id)
             if not session:
@@ -747,6 +709,18 @@ class HybridMemoryManager:
             clean = urllib.parse.unquote(image_id).strip()
             session["images"][clean] = data
 
+    def _register_chapter_image(self, meta: dict, resolved_path: str) -> Tuple[str, str]:
+        with self._lock:
+            image_map = meta.setdefault("image_map", {})
+            matched = resolve_image_map_entry(image_map, resolved_path)
+            if not matched:
+                matched = resolve_image_map_entry(image_map, posixpath.basename(resolved_path))
+            if matched:
+                return matched
+            matched_id = unique_image_map_id(image_map, resolved_path)
+            image_map[matched_id] = resolved_path
+            return matched_id, resolved_path
+
     # --- Tier 1: Instant Active Chapter Peek ---
     def get_or_intercept_chapter(
         self,
@@ -755,43 +729,57 @@ class HybridMemoryManager:
         raw_bytes: bytes,
         meta: dict,
     ) -> str:
-        """
-        Tier 1: Returns chapter HTML from RAM immediately if buffered;
-        otherwise runs in-memory normalization pipeline and caches in RAM (< 0.2ms).
-        Also preloads any images referenced in this chapter directly into RAM.
-        """
-        session = self.get_session(doc_id) or self.register_session(doc_id, meta)
+        """Return chapter HTML from RAM immediately, or normalize on-the-fly and cache."""
+        session = self.attach_meta(doc_id, meta)
 
         with self._lock:
             cached_html = session["chapters"].get(chapter_idx)
             if cached_html is not None:
                 return cached_html
+            spine = list(meta.get("spine", []) or [])
+            raw_htmls = dict(session.get("raw_htmls") or {})
 
-        # Chapter not yet in RAM; normalize on-the-fly
-        spine = meta.get("spine", [])
-        chapter_href = spine[chapter_idx] if 0 <= chapter_idx < len(spine) else f"chapter_{chapter_idx}.xhtml"
-        with self._lock:
-            raw_htmls = session.get("raw_htmls") or {}
+        chapter_href = (
+            spine[chapter_idx] if 0 <= chapter_idx < len(spine) else f"chapter_{chapter_idx}.xhtml"
+        )
         cleaned_html, chapter_images = self._run_chapter_pipeline(
             raw_bytes,
             chapter_href,
             meta,
             next_has_header=_spine_next_has_header(spine, chapter_idx, raw_htmls),
+            session=session,
         )
 
         with self._lock:
-            session["chapters"][chapter_idx] = cleaned_html
+            is_current = self._active_sessions.get(doc_id) is session
+            cur_spine = list(meta.get("spine", []) or [])
+            if is_current:
+                if session.get("book_passes"):
+                    # Whole-book finalization already completed; never overwrite finalized HTML
+                    # with pre-pass chapter HTML. Return the finalized chapter at its current index.
+                    target_idx = (
+                        chapter_idx
+                        if 0 <= chapter_idx < len(cur_spine) and cur_spine[chapter_idx] == chapter_href
+                        else next((i for i, h in enumerate(cur_spine) if h == chapter_href), -1)
+                    )
+                    if target_idx >= 0 and target_idx in session["chapters"]:
+                        return session["chapters"][target_idx]
+                else:
+                    target_idx = (
+                        chapter_idx
+                        if 0 <= chapter_idx < len(cur_spine) and cur_spine[chapter_idx] == chapter_href
+                        else next((i for i, h in enumerate(cur_spine) if h == chapter_href), -1)
+                    )
+                    if target_idx >= 0:
+                        session["chapters"][target_idx] = cleaned_html
+                        meta.setdefault("chapter_images", {})[str(target_idx)] = [
+                            img_id for img_id, _ in chapter_images
+                        ]
+            epub_path = meta.get("source_path") or meta.get("path")
 
-        if "chapter_images" not in meta:
-            meta["chapter_images"] = {}
-        if str(chapter_idx) not in meta["chapter_images"]:
-            meta["chapter_images"][str(chapter_idx)] = [img_id for img_id, _ in chapter_images]
-
-        # Preload this chapter's images into RAM
-        epub_path = meta.get("source_path")
         if epub_path and chapter_images:
             for img_id, zip_path in chapter_images:
-                if not self.get_cached_image(doc_id, img_id):
+                if self.get_cached_image_exact(doc_id, img_id) is None:
                     try:
                         img_bytes = call_peeker_single(epub_path, zip_path)
                         self.cache_image(doc_id, img_id, img_bytes)
@@ -800,36 +788,42 @@ class HybridMemoryManager:
 
         return cleaned_html
 
-    def get_raw_chapter_bytes(self, doc_id: str, meta: dict, chapter_idx: int) -> Optional[bytes]:
-        """Return streamed raw chapter bytes if Tier 2 already decompressed the book."""
+    def get_raw_chapter_bytes(
+        self,
+        doc_id: str,
+        meta: dict,
+        chapter_idx: int,
+    ) -> Optional[bytes]:
+        """Return streamed raw chapter bytes if Tier 2 / manifest already decompressed them."""
         session = self.get_session(doc_id)
         if not session:
             return None
-        spine = meta.get("spine", []) if meta else session.get("meta", {}).get("spine", [])
+        with self._lock:
+            spine = list(
+                (meta.get("spine") if meta else (session.get("meta") or {}).get("spine")) or []
+            )
+            raw_htmls = dict(session.get("raw_htmls") or {})
         if not (0 <= chapter_idx < len(spine)):
             return None
-        with self._lock:
-            raw_htmls = session.get("raw_htmls") or {}
         return _raw_for_href(raw_htmls, spine[chapter_idx])
 
     def wait_for_text_buffer(self, doc_id: str, timeout: float = 120.0) -> bool:
-        """Block until the background RAM buffer finishes or `timeout` elapses."""
+        """Block until the background RAM buffer + book passes finish or `timeout` elapses."""
         session = self.get_session(doc_id)
         if not session:
             return False
         with self._lock:
             status = session.get("status")
+            passes_done = bool(session.get("book_passes"))
             event = session.get("filled_event")
-            spine_len = len((session.get("meta") or {}).get("spine") or [])
-            buffered = len(session.get("chapters") or {})
-        if status == "complete" or (spine_len and buffered >= spine_len):
+        if status == "complete" and passes_done:
             return True
         if event is None:
             return False
         return bool(event.wait(timeout=timeout))
 
     def get_buffer_status(self, doc_id: str) -> Dict[str, Any]:
-        """Tier 2 RAM fill progress. Progress math must wait until ready=True."""
+        """Tier 2 RAM fill progress. Progress math waits until `ready=True` (post-finalization)."""
         session = self.get_session(doc_id)
         if not session:
             return {"status": "missing", "buffered": 0, "total": 0, "ready": False}
@@ -837,13 +831,145 @@ class HybridMemoryManager:
             status = session.get("status") or "ready"
             buffered = len(session.get("chapters") or {})
             spine_len = len((session.get("meta") or {}).get("spine") or [])
-        ready = status == "complete" or (spine_len > 0 and buffered >= spine_len)
+            passes_done = bool(session.get("book_passes"))
+        ready = status == "complete" and passes_done
         return {
             "status": "complete" if ready else status,
             "buffered": buffered,
             "total": spine_len,
             "ready": ready,
         }
+
+    def _fetch_image_bytes(
+        self,
+        doc_id: str,
+        epub_path: Optional[str],
+        img_id: str,
+        zip_path: str,
+    ) -> Optional[bytes]:
+        cached = self.get_cached_image_exact(doc_id, img_id)
+        if cached is not None:
+            return cached
+        if not epub_path or not zip_path:
+            return None
+        try:
+            data = call_peeker_single(epub_path, zip_path)
+            self.cache_image(doc_id, img_id, data)
+            return data
+        except Exception:
+            return None
+
+    # --- Unified Whole-Book Finalizer (Tier 2 Worker + synthesize_full_content) ---
+    def finalize_book_session(
+        self,
+        doc_id: str,
+        meta: Dict[str, Any],
+        session: Dict[str, Any],
+    ) -> Tuple[List[str], List[Dict[str, Any]], Dict[str, Any], Dict[str, str], str]:
+        """Run whole-book passes, post-pass compaction, TOC binding, and conditional `info.json` save.
+
+        Idempotent under `passes_lock` so Tier 2 worker and `synthesize_full_content`
+        always produce identical pages, compacted indices, and TOC targets.
+        """
+        passes_lock = self.get_passes_lock(session)
+        with passes_lock:
+            with self._lock:
+                passes_done = bool(session.get("book_passes"))
+                spine = list(meta.get("spine") or [])
+                pages = [
+                    session["chapters"].get(i, "<p>[Missing Chapter]</p>")
+                    for i in range(len(spine))
+                ]
+                epub_path = meta.get("source_path") or meta.get("path")
+                image_map_snapshot = dict(meta.get("image_map") or {})
+
+            if not passes_done and pages:
+                stylesheet = self.get_or_build_stylesheet(meta, session=session)
+                with self._lock:
+                    inline_chunks = list(session.get("inline_css_chunks") or [])
+                extra_orn_sheet = (
+                    BookStyleSheet.parse("\n".join(inline_chunks)) if inline_chunks else None
+                )
+
+                def _fetch_img(img_id: str, zip_path: str) -> Optional[bytes]:
+                    return self._fetch_image_bytes(doc_id, epub_path, img_id, zip_path)
+
+                pages = apply_book_passes(
+                    pages=pages,
+                    stylesheet=stylesheet,
+                    image_map=image_map_snapshot,
+                    doc_id=doc_id,
+                    resolve_image=resolve_image_map_entry,
+                    fetch_image_bytes=_fetch_img,
+                    extra_ornament_sheet=extra_orn_sheet,
+                )
+
+            compaction: Optional[Tuple[Dict[int, int], List[int]]] = None
+            with self._lock:
+                is_current = self._active_sessions.get(doc_id) is session
+                if not passes_done and len(pages) == len(meta.get("spine") or []):
+                    for idx, page_html in enumerate(pages):
+                        session["chapters"][idx] = page_html
+
+                compaction = compact_empty_reader_pages_in_memory(meta, session["chapters"])
+                if compaction is not None:
+                    session["note_index_key"] = None
+                    session["note_index"] = None
+
+                cur_spine = list(meta.get("spine") or [])
+                pages = [
+                    session["chapters"].get(i, "<p>[Missing Chapter]</p>")
+                    for i in range(len(cur_spine))
+                ]
+                toc_snapshot = [dict(item) for item in (meta.get("toc_map") or [])]
+
+            # Persist remapped progress/camera indices OUTSIDE `self._lock`, ONLY if book still exists & session is active.
+            if compaction is not None and doc_id and is_current and book_info_path(doc_id).exists():
+                spine_to_page, kept = compaction
+                try:
+                    # Ensure lazy migration from legacy progress.json if needed, then remap atomically.
+                    load_book_progress(doc_id)
+                    progress_db.remap_page_indices(
+                        book_progress_db_path(doc_id),
+                        doc_id,
+                        lambda old_p: remap_page_index(old_p, spine_to_page, kept),
+                        allow_shelf=True,
+                    )
+                except Exception:
+                    pass
+
+            toc_map = stamp_peek_toc_targets(pages, toc_snapshot)
+
+            with self._lock:
+                is_current = self._active_sessions.get(doc_id) is session
+                meta["toc_map"] = toc_map
+                session["meta"] = meta
+                session["book_passes"] = True
+                if len(session["chapters"]) >= len(meta.get("spine") or []):
+                    session["status"] = "complete"
+                    session["raw_htmls"] = {}
+                    event = session.get("filled_event")
+                    if event is not None:
+                        event.set()
+                fingerprint = book_info_fingerprint(meta)
+                needs_save = is_current and (fingerprint != session.get("saved_info"))
+                info_snapshot = copy.deepcopy(stored_book_info(meta)) if needs_save else None
+                public_meta = copy.deepcopy(public_book_meta(meta))
+                final_image_map = dict(meta.get("image_map") or {})
+                language = meta.get("language", "en")
+
+            if needs_save and info_snapshot is not None and book_info_path(doc_id).exists():
+                try:
+                    with self._lock:
+                        still_current = self._active_sessions.get(doc_id) is session
+                    if still_current and book_info_path(doc_id).exists():
+                        save_book_info(doc_id, info_snapshot)
+                        with self._lock:
+                            session["saved_info"] = fingerprint
+                except Exception as e:
+                    print(f"[Memories] Failed to persist peek maps for {doc_id}: {e}")
+
+            return pages, toc_map, public_meta, final_image_map, language
 
     # --- Tier 2: Background Text Buffer Preloader ---
     def start_background_text_buffer(
@@ -852,12 +978,8 @@ class HybridMemoryManager:
         meta: dict,
         peeker_caller_fn: Any,
     ) -> None:
-        """
-        Tier 2: Spawns background worker to buffer all remaining text chapters
-        into RAM (~2ms for C++ peek, ~15ms for Selectolax normalization).
-        Navigation must not wait on this worker: TOC/page jumps peek one chapter.
-        """
-        session = self.get_session(doc_id) or self.register_session(doc_id, meta)
+        """Spawn background worker to buffer all remaining chapters into RAM."""
+        session = self.attach_meta(doc_id, meta)
 
         with self._lock:
             if session["status"] in ("buffering", "complete"):
@@ -870,10 +992,11 @@ class HybridMemoryManager:
             else:
                 event.clear()
 
-        def worker():
-            epub_path = meta.get("source_path")
-            spine = meta.get("spine", [])
-            event = session.get("filled_event")
+        def worker() -> None:
+            with self._lock:
+                epub_path = meta.get("source_path") or meta.get("path")
+                spine = list(meta.get("spine", []) or [])
+                event = session.get("filled_event")
 
             try:
                 if not source_epub_is_present(epub_path):
@@ -881,9 +1004,9 @@ class HybridMemoryManager:
                         session["status"] = "missing"
                     print(f"[Tier 2] Book missing from path: {epub_path}")
                     return
-                # Reuse the manifest's HTML stream; otherwise peek all chapters in one shot.
+
                 with self._lock:
-                    all_raw_htmls = session.get("raw_htmls") or {}
+                    all_raw_htmls = dict(session.get("raw_htmls") or {})
                 if not all_raw_htmls:
                     all_raw_htmls = peeker_caller_fn(epub_path, mode="html")
                     with self._lock:
@@ -895,31 +1018,26 @@ class HybridMemoryManager:
                             continue
 
                     raw_bytes = _raw_for_href(all_raw_htmls, href)
-                    if raw_bytes:
+                    if raw_bytes is None:
+                        try:
+                            raw_bytes = call_peeker_single(epub_path, href)
+                        except Exception:
+                            raw_bytes = None
+                    if raw_bytes is not None:
                         page_html, _ = self._run_chapter_pipeline(
                             raw_bytes,
                             href,
                             meta,
                             next_has_header=_spine_next_has_header(spine, idx, all_raw_htmls),
+                            session=session,
                         )
                         with self._lock:
                             session["chapters"][idx] = page_html
+                    elif source_epub_is_present(epub_path):
+                        with self._lock:
+                            session["chapters"][idx] = "<p>[Missing Chapter]</p>"
 
-                with self._lock:
-                    pages = [
-                        session["chapters"].get(i, "<p>[Missing Chapter]</p>")
-                        for i in range(len(spine))
-                    ]
-                try:
-                    pages = apply_peek_book_passes(pages, meta, session)
-                except Exception as e:
-                    print(f"[Tier 2] Book scene-break passes failed: {e}")
-                with self._lock:
-                    for idx, page_html in enumerate(pages):
-                        session["chapters"][idx] = page_html
-                    session["book_passes"] = True
-                    session["status"] = "complete"
-
+                self.finalize_book_session(doc_id, meta, session)
             except Exception as e:
                 with self._lock:
                     session["status"] = "error"
@@ -930,65 +1048,42 @@ class HybridMemoryManager:
 
         threading.Thread(target=worker, daemon=True, name=f"buffer-{doc_id[:8]}").start()
 
-    # --- In-Memory Chapter Pipeline ---
+    # --- In-Memory Chapter Pipeline (delegates to `app/parser/chapter_pipeline.py`) ---
     def _run_chapter_pipeline(
         self,
         raw_bytes: bytes,
         chapter_href: str,
         meta: dict,
         next_has_header: bool = False,
+        session: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, List[Tuple[str, str]]]:
-        """Applies normalization pipeline to raw chapter bytes completely in memory."""
-        raw_str = raw_bytes.decode("utf-8", errors="ignore")
-        try:
-            raw_str = pre_parse_clean(raw_str)
-        except Exception:
-            pass
+        """Run the 10-stage DOM-first EPUB chapter pipeline completely in memory."""
+        with self._lock:
+            doc_id = str(meta.get("id") or "")
+            epub_path = meta.get("source_path") or meta.get("path")
+            titles, rich = ensure_toc_normalizer_inputs(meta)
+            known_toc_titles = set(titles)
+            rich_toc_map = dict(rich)
+            chapter_ops = (meta.get("refn_ops") or {}).get(document_name(chapter_href))
 
-        tree = HTMLParser(raw_str)
-        known_toc_titles, rich_toc_map = ensure_toc_normalizer_inputs(meta)
-
-        # Replay the whole-book note analysis; detection never runs per chapter.
-        try:
-            apply_ops(tree, (meta.get("refn_ops") or {}).get(document_name(chapter_href)))
-        except Exception as e:
-            print(f"[Memories] Note replay failed for {chapter_href}: {e}")
-
-        try:
-            force_formatting_markers(tree)
-        except Exception:
-            pass
-
-        try:
-            _normalize_epub_html(
-                tree=tree,
-                known_toc_titles=known_toc_titles,
-                current_href=chapter_href,
-                rich_toc_map=rich_toc_map,
-                next_has_header=next_has_header,
-            )
-        except Exception:
-            pass
-
-        # Image URL redirection, tag cleaning, eager/lazy loading
-        chapter_images = intercept_image_tags(tree, chapter_href, meta)
-
-        intercept_scene_breaks(tree)
-
-        assign_epub_block_ids(tree)
-
-        try:
-            wrap_local_ornament_images(tree)
-        except Exception as e:
-            print(f"[Memories] Local image scene-break wrap failed: {e}")
-
-        # 6. Target HTML extraction & Marker restoration
-        target = tree.body or tree.root
-        page_html = (target.html if target else tree.html) or ""
-        page_html = re.sub(r">\s*\n+\s*<", "><", page_html)
-        page_html = restore_inline_markers(page_html)
-
-        return page_html, chapter_images
+        stylesheet = self.get_or_build_stylesheet(meta, session=session)
+        ctx = ChapterContext(
+            doc_id=doc_id,
+            chapter_href=chapter_href,
+            stylesheet=stylesheet,
+            known_toc_titles=known_toc_titles,
+            rich_toc_map=rich_toc_map,
+            chapter_ops=chapter_ops,
+            next_has_header=next_has_header,
+            register_image=lambda resolved: self._register_chapter_image(meta, resolved),
+            fetch_image_bytes=(
+                (lambda img_id, zip_path: self._fetch_image_bytes(doc_id, epub_path, img_id, zip_path))
+                if epub_path
+                else None
+            ),
+            on_chapter_css=lambda css_txt: self.record_chapter_css(session, css_txt),
+        )
+        return run_chapter_pipeline(raw_bytes, ctx)
 
     # --- Fast In-Memory Global Search (Powered by Tier 2 Buffer) ---
     def search_in_memory(
@@ -998,99 +1093,67 @@ class HybridMemoryManager:
         match_case: bool = False,
         whole_word: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Search buffered chapter HTML using the same query rules as library.search_book."""
         session = self.get_session(doc_id)
         if not session or not query.strip():
             return []
-
-        q_norm = (
-            query.replace("‘", "'")
-            .replace("’", "'")
-            .replace("´", "'")
-            .replace("`", "'")
-            .replace("“", '"')
-            .replace("”", '"')
-        )
-        flags = 0 if match_case else re.IGNORECASE
-        escaped_q = escape_search_query(q_norm)
-        if not escaped_q:
-            return []
-        pattern_str = rf"\b{escaped_q}\b" if whole_word else escaped_q
-        try:
-            pattern = re.compile(pattern_str, flags)
-        except Exception:
-            return []
-
         with self._lock:
-            chapters = list(session["chapters"].items())
-
-        results: List[Dict[str, Any]] = []
-        for ch_idx, ch_html in chapters:
-            page_text = html_to_search_text(ch_html)
-            for match in pattern.finditer(page_text):
-                pos = match.start()
-                context_start = max(0, pos - 50)
-                context_end = min(len(page_text), match.end() + 50)
-                snippet = page_text[context_start:context_end].strip()
-                if context_start > 0:
-                    snippet = "..." + snippet
-                if context_end < len(page_text):
-                    snippet = snippet + "..."
-                results.append({
-                    "page_index": ch_idx,
-                    "snippet": snippet,
-                    "position": pos,
-                })
-
-        return results
+            chapters = sorted(session["chapters"].items())
+        return search_pages_text(
+            chapters,
+            query,
+            match_case=match_case,
+            whole_word=whole_word,
+        )
 
     # --- Cross-Chapter Footnote Resolver (Powered by Tier 2 Buffer) ---
-    def resolve_footnote(self, doc_id: str, target_file: str, target_anchor: str) -> Optional[str]:
-        """Looks up footnote definition from metadata map, then RAM chapter HTML."""
+    def resolve_footnote_with_page(
+        self,
+        doc_id: str,
+        target_file: str,
+        target_anchor: str,
+    ) -> Tuple[Optional[str], int]:
+        """Look up footnote definition from cached note_index, then RAM chapter HTML."""
         session = self.get_session(doc_id)
         if not session:
-            return None
+            return None, -1
 
-        meta = session.get("meta", {})
-        spine = meta.get("spine", [])
-        footnotes = meta.get("footnotes")
-        clean_anchor = target_anchor.lstrip("#")
-        note = lookup_note(footnotes, spine, note_index(footnotes, spine), target_file, clean_anchor)
+        with self._lock:
+            meta = session.get("meta") or {}
+            spine = list(meta.get("spine") or [])
+            footnotes = copy.deepcopy(meta.get("footnotes"))
+            epub_path = meta.get("source_path") or meta.get("path")
+
+        clean_anchor = urllib.parse.unquote(str(target_anchor or "")).lstrip("#").strip()
+        idx_map = self.get_or_build_note_index(doc_id, footnotes, spine)
+        note = lookup_note(footnotes, spine, idx_map, target_file, clean_anchor)
 
         target_page_idx = note.get("page", -1) if note else _spine_page_index(spine, target_file)
         if target_page_idx < 0:
-            return None
+            return None, -1
 
         with self._lock:
             page_html = session["chapters"].get(target_page_idx)
         if not page_html and target_page_idx < len(spine):
             raw_bytes = self.get_raw_chapter_bytes(doc_id, meta, target_page_idx)
-            epub_path = meta.get("source_path")
             if raw_bytes is None and source_epub_is_present(epub_path):
-                raw_bytes = call_peeker_single(epub_path, spine[target_page_idx])
-            if raw_bytes:
+                try:
+                    raw_bytes = call_peeker_single(epub_path, spine[target_page_idx])
+                except Exception:
+                    raw_bytes = None
+            if raw_bytes is not None:
                 page_html = self.get_or_intercept_chapter(doc_id, target_page_idx, raw_bytes, meta)
         if not page_html:
-            return None
+            return None, -1
 
-        tree = HTMLParser(page_html)
         jump_id = (note["ids"][0] if note and note.get("ids") else None) or clean_anchor
-        el = (
-            tree.css_first(f'[data-orig-id="{jump_id}"]')
-            or tree.css_first(f'[id="{jump_id}"]')
-            or tree.css_first(f'[name="{jump_id}"]')
-        )
-        if el is None:
-            return None
-        # Same owner as library.js extractFootnoteHtml(): the note itself, never its list.
-        container = el
-        while container is not None and container.tag not in ("body", "html"):
-            if container.tag in ("aside", "li") or is_definition(container) or "epub-footnote" in (container.attributes or {}).get("class", ""):
-                break
-            container = container.parent
-        if container is None or container.tag in ("body", "html"):
-            container = el if el.tag == "p" else (find_parent(el, ("p",)) or el.parent or el)
-        return container.inner_html
+        fn_html = extract_footnote_html(page_html, jump_id)
+        if fn_html is None:
+            return None, -1
+        return fn_html, target_page_idx
+
+    def resolve_footnote(self, doc_id: str, target_file: str, target_anchor: str) -> Optional[str]:
+        footnote_html, _ = self.resolve_footnote_with_page(doc_id, target_file, target_anchor)
+        return footnote_html
 
 
 # Global Hybrid Memory Manager Singleton
@@ -1098,10 +1161,9 @@ memory_manager = HybridMemoryManager()
 
 
 # ---------------------------------------------------------------------------
-# Peek sidecars: userdata/library/<doc_id>/info.json + progress.json
-# PDF / legacy sidecars: userdata/metadata/<doc_id>/info.json + progress.json
+# Peek sidecars: userdata/library/<doc_id>/info.json + progress.db
+# PDF / legacy sidecars: userdata/metadata/<doc_id>/info.json + progress.db
 # ---------------------------------------------------------------------------
-
 
 def book_sidecar_dir(doc_id: str) -> Path:
     return library_dir / str(doc_id)
@@ -1111,8 +1173,8 @@ def book_info_path(doc_id: str) -> Path:
     return book_sidecar_dir(doc_id) / "info.json"
 
 
-def book_progress_path(doc_id: str) -> Path:
-    return book_sidecar_dir(doc_id) / "progress.json"
+def book_progress_db_path(doc_id: str) -> Path:
+    return progress_db.db_path_for(book_sidecar_dir(doc_id))
 
 
 def pdf_sidecar_dir(doc_id: str) -> Path:
@@ -1123,15 +1185,13 @@ def pdf_info_path(doc_id: str) -> Path:
     return pdf_sidecar_dir(doc_id) / "info.json"
 
 
-def pdf_progress_path(doc_id: str) -> Path:
-    return pdf_sidecar_dir(doc_id) / "progress.json"
+def pdf_progress_db_path(doc_id: str) -> Path:
+    return progress_db.db_path_for(pdf_sidecar_dir(doc_id))
 
 
 def delete_peek_sidecar(doc_id: str) -> None:
-    """Remove userdata/library/<id>/ (info + progress) and drop the RAM session."""
-    sidecar = book_sidecar_dir(doc_id)
-    if sidecar.exists():
-        shutil.rmtree(sidecar, ignore_errors=True)
+    """Remove `userdata/library/<id>/` (info + progress) and drop the RAM session."""
+    progress_db.remove_sidecar_dir(book_sidecar_dir(doc_id))
     leftover_meta = metadata_dir / f"{doc_id}.json"
     if leftover_meta.exists():
         leftover_meta.unlink(missing_ok=True)
@@ -1139,10 +1199,8 @@ def delete_peek_sidecar(doc_id: str) -> None:
 
 
 def delete_pdf_sidecar(doc_id: str) -> None:
-    """Remove userdata/metadata/<id>/ (PDF/legacy info + progress). No shelf_status."""
-    sidecar = pdf_sidecar_dir(doc_id)
-    if sidecar.exists() and sidecar.is_dir():
-        shutil.rmtree(sidecar, ignore_errors=True)
+    """Remove `userdata/metadata/<id>/` (PDF/legacy info + progress)."""
+    progress_db.remove_sidecar_dir(pdf_sidecar_dir(doc_id))
 
 
 def _read_json_file(path: Path) -> Optional[Dict[str, Any]]:
@@ -1167,7 +1225,11 @@ def save_book_info(doc_id: str, info: Dict[str, Any]) -> None:
 
 
 def load_book_progress(doc_id: str) -> Optional[Dict[str, Any]]:
-    return _read_json_file(book_progress_path(doc_id))
+    return progress_db.load_progress(book_progress_db_path(doc_id), doc_id, allow_shelf=True)
+
+
+def load_book_camera(doc_id: str) -> Optional[Dict[str, Any]]:
+    return progress_db.load_camera(book_progress_db_path(doc_id))
 
 
 def empty_book_progress(doc_id: str) -> Dict[str, Any]:
@@ -1194,14 +1256,7 @@ def _progress_int(src: Dict[str, Any], *keys: str, default: int = 0) -> int:
     return default
 
 
-def normalize_shelf_status(value: Any) -> Optional[str]:
-    """KOReader-style shelf: only hold/finished are stored. reading is the idle default."""
-    raw = str(value or "").strip().lower().replace("_", " ")
-    if raw in ("hold", "on hold"):
-        return "hold"
-    if raw in ("finished", "finish"):
-        return "finished"
-    return None
+normalize_shelf_status = progress_db.normalize_shelf_status
 
 
 def sidecar_kind(doc_id: str) -> Optional[str]:
@@ -1212,76 +1267,69 @@ def sidecar_kind(doc_id: str) -> Optional[str]:
     return None
 
 
-def progress_file_for(doc_id: str, kind: Optional[str] = None) -> Path:
+def progress_db_for(doc_id: str, kind: Optional[str] = None) -> Path:
     resolved = kind or sidecar_kind(doc_id) or "peek"
     if resolved == "pdf":
-        return pdf_progress_path(doc_id)
-    return book_progress_path(doc_id)
-
-
-def normalize_book_progress(
-    doc_id: str,
-    entry: Optional[Dict[str, Any]] = None,
-    progress_path: Optional[Path] = None,
-    allow_shelf: bool = True,
-) -> Dict[str, Any]:
-    src = entry or {}
-    path = progress_path or book_progress_path(doc_id)
-    prev = _read_json_file(path) or {}
-    disable_br = src.get("disable_br")
-    if disable_br is None:
-        disable_br = prev.get("disable_br", False)
-        if src.get("current_page") is None and prev.get("current_page") is not None:
-            src = {**prev, **src}
-    display_total = _progress_int(src, "total_pages", "totalPages", default=0)
-    payload = {
-        "id": doc_id,
-        "currentPage": _progress_int(src, "currentPage"),
-        "lastSentenceId": src.get("lastSentenceId"),
-        "lastSentenceIndex": _progress_int(src, "lastSentenceIndex"),
-        "disable_br": bool(disable_br),
-        "current_page": _progress_int(src, "current_page", default=0),
-        "total_pages": display_total if display_total > 0 else 1,
-        "progress_percent": _progress_int(src, "progress_percent", default=0),
-    }
-    # Peek EPUB only. PDF/legacy metadata folders never persist shelf_status.
-    if allow_shelf:
-        if "shelf_status" in src:
-            shelf = normalize_shelf_status(src.get("shelf_status"))
-        else:
-            shelf = normalize_shelf_status(prev.get("shelf_status"))
-        if shelf:
-            payload["shelf_status"] = shelf
-    return payload
+        return pdf_progress_db_path(doc_id)
+    return book_progress_db_path(doc_id)
 
 
 def save_book_progress(
     doc_id: str,
     entry: Dict[str, Any],
-    rotate_old: bool = False,
     kind: Optional[str] = None,
+    preserve_mtime: bool = False,
+    require_parent: bool = False,
 ) -> None:
     resolved = kind or sidecar_kind(doc_id) or "peek"
-    path = progress_file_for(doc_id, resolved)
-    allow_shelf = resolved == "peek"
-    payload = normalize_book_progress(
+    db_path = progress_db_for(doc_id, resolved)
+    progress_db.upsert_progress(
+        db_path,
         doc_id,
         entry,
-        progress_path=path,
-        allow_shelf=allow_shelf,
+        allow_shelf=(resolved == "peek"),
+        touch_accessed=not preserve_mtime,
+        require_parent=require_parent,
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if rotate_old:
-        save_json_rotate_old(path, payload, indent=2)
-    else:
-        safe_save_json(path, payload, indent=2)
+
+
+def save_book_camera(
+    doc_id: str,
+    payload: Dict[str, Any],
+    kind: Optional[str] = None,
+    touch_accessed: bool = True,
+    require_parent: bool = False,
+) -> Dict[str, Any]:
+    resolved = kind or sidecar_kind(doc_id) or "peek"
+    db_path = progress_db_for(doc_id, resolved)
+    return progress_db.upsert_camera(
+        db_path,
+        payload,
+        touch_accessed=touch_accessed,
+        require_parent=require_parent,
+    )
+
+
+def touch_book_accessed(
+    doc_id: str,
+    ts_ms: Optional[int] = None,
+    kind: Optional[str] = None,
+    require_parent: bool = False,
+) -> int:
+    resolved = kind or sidecar_kind(doc_id) or "peek"
+    db_path = progress_db_for(doc_id, resolved)
+    return progress_db.touch_last_accessed(
+        db_path,
+        doc_id,
+        ts_ms=ts_ms,
+        allow_shelf=(resolved == "peek"),
+        require_parent=require_parent,
+    )
 
 
 def set_book_shelf_status(doc_id: str, status: str) -> Dict[str, Any]:
-    """Set KOReader shelf status. reading clears the key; hold/finished are stored."""
-    entry = dict(load_book_progress(doc_id) or empty_book_progress(doc_id))
-    entry["shelf_status"] = status
-    save_book_progress(doc_id, entry)
+    """Set KOReader shelf status. `reading` clears the key; `hold`/`finished` are stored."""
+    progress_db.update_shelf_status(book_progress_db_path(doc_id), doc_id, status)
     item = peek_catalog_item(doc_id)
     if not item:
         raise FileNotFoundError(doc_id)
@@ -1307,7 +1355,11 @@ def save_pdf_info(doc_id: str, info: Dict[str, Any]) -> None:
 
 
 def load_pdf_progress(doc_id: str) -> Optional[Dict[str, Any]]:
-    return _read_json_file(pdf_progress_path(doc_id))
+    return progress_db.load_progress(pdf_progress_db_path(doc_id), doc_id, allow_shelf=False)
+
+
+def load_pdf_camera(doc_id: str) -> Optional[Dict[str, Any]]:
+    return progress_db.load_camera(pdf_progress_db_path(doc_id))
 
 
 def load_any_progress(doc_id: str) -> Optional[Dict[str, Any]]:
@@ -1318,6 +1370,14 @@ def load_any_progress(doc_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def load_any_camera(doc_id: str) -> Optional[Dict[str, Any]]:
+    if is_peek_book(doc_id):
+        return load_book_camera(doc_id)
+    if is_pdf_sidecar_book(doc_id):
+        return load_pdf_camera(doc_id)
+    return None
+
+
 def get_peek_source_path(doc_id: str) -> Optional[str]:
     info = load_book_info(doc_id)
     if not info:
@@ -1325,11 +1385,21 @@ def get_peek_source_path(doc_id: str) -> Optional[str]:
     return info.get("source_path") or info.get("path")
 
 
+def _normalize_fs_path_key(raw_path: str) -> str:
+    text = str(raw_path or "").strip()
+    if not text:
+        return ""
+    try:
+        resolved = str(Path(text).resolve())
+    except OSError:
+        resolved = text
+    return os.path.normcase(os.path.normpath(resolved))
+
+
 def find_peek_id_by_path(epub_path: str) -> Optional[str]:
-    target = str(Path(epub_path).resolve()) if epub_path else ""
-    if not target or not library_dir.exists():
+    target_key = _normalize_fs_path_key(epub_path)
+    if not target_key or not library_dir.exists():
         return None
-    target_l = target.lower()
     try:
         for folder in library_dir.iterdir():
             if not folder.is_dir():
@@ -1338,7 +1408,7 @@ def find_peek_id_by_path(epub_path: str) -> Optional[str]:
             if not info:
                 continue
             stored = str(info.get("source_path") or info.get("path") or "")
-            if stored and stored.lower() == target_l:
+            if stored and _normalize_fs_path_key(stored) == target_key:
                 return folder.name
     except Exception:
         return None
@@ -1363,8 +1433,6 @@ def overlay_catalog_item(row: Dict[str, Any]) -> Dict[str, Any]:
     merged["bookType"] = "epub"
     if info.get("language"):
         merged["language"] = info.get("language")
-    # currentPage is the spine/HTML index used to resume the chapter peek.
-    # current_page / total_pages are EPUB display pages (1024 chars), never spine length.
     merged["currentPage"] = progress.get("currentPage", 0)
     display_total = progress.get("total_pages")
     try:
@@ -1381,11 +1449,8 @@ def overlay_catalog_item(row: Dict[str, Any]) -> Dict[str, Any]:
     merged["lastSentenceIndex"] = progress.get("lastSentenceIndex", 0)
     merged["disable_br"] = bool(progress.get("disable_br"))
     merged["shelf_status"] = normalize_shelf_status(progress.get("shelf_status")) or "reading"
-    prog_file = book_progress_path(doc_id)
-    try:
-        merged["lastAccessed"] = prog_file.stat().st_mtime * 1000 if prog_file.exists() else 0
-    except OSError:
-        merged["lastAccessed"] = 0
+    merged["lastAccessed"] = int(progress.get("lastAccessed") or 0)
+    merged["camera"] = load_book_camera(doc_id)
     return merged
 
 
@@ -1405,14 +1470,18 @@ def list_peek_catalog() -> List[Dict[str, Any]]:
         return []
     items: List[Dict[str, Any]] = []
     try:
-        for folder in library_dir.iterdir():
-            if not folder.is_dir():
-                continue
+        entries = list(library_dir.iterdir())
+    except Exception:
+        return items
+    for folder in entries:
+        if not folder.is_dir():
+            continue
+        try:
             item = peek_catalog_item(folder.name)
             if item:
                 items.append(item)
-    except Exception:
-        return items
+        except Exception as exc:
+            print(f"[LIBRARY] Skipping unreadable peek book {folder.name}: {exc}")
     return items
 
 
@@ -1423,10 +1492,12 @@ def _normalize_legacy_book_type(value: Any) -> Optional[str]:
     return None
 
 
-def split_pdf_sidecar_row(row: Dict[str, Any], doc_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """info.json = identity; progress.json = same schema as peek (no shelf_status)."""
+def split_pdf_sidecar_row(
+    row: Dict[str, Any],
+    doc_id: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     total_pages = _progress_int(row, "totalPages", "total_pages", default=1)
-    info = {
+    info: Dict[str, Any] = {
         "id": doc_id,
         "fileName": row.get("fileName") or row.get("title") or doc_id,
         "title": row.get("title") or row.get("fileName") or doc_id,
@@ -1440,6 +1511,7 @@ def split_pdf_sidecar_row(row: Dict[str, Any], doc_id: str) -> Tuple[Dict[str, A
         "currentPage": row.get("currentPage"),
         "lastSentenceId": row.get("lastSentenceId"),
         "lastSentenceIndex": row.get("lastSentenceIndex"),
+        "lastAccessed": row.get("lastAccessed"),
         "disable_br": row.get("disable_br"),
         "current_page": row.get("current_page"),
         "total_pages": row.get("total_pages") if row.get("total_pages") is not None else total_pages,
@@ -1456,12 +1528,11 @@ def upsert_pdf_sidecar(row: Dict[str, Any]) -> Dict[str, Any]:
     merged_row = {**existing, **row, "id": doc_id}
     info, progress = split_pdf_sidecar_row(merged_row, doc_id)
     save_pdf_info(doc_id, info)
-    save_book_progress(doc_id, progress, rotate_old=False, kind="pdf")
+    save_book_progress(doc_id, progress, kind="pdf")
     return pdf_catalog_item(doc_id) or overlay_pdf_catalog_item(info)
 
 
 def overlay_pdf_catalog_item(row: Dict[str, Any]) -> Dict[str, Any]:
-    """PDF/legacy catalog row. Never exposes shelf_status."""
     doc_id = str(row.get("id") or "")
     if not doc_id:
         return row
@@ -1490,11 +1561,8 @@ def overlay_pdf_catalog_item(row: Dict[str, Any]) -> Dict[str, Any]:
     merged["lastSentenceId"] = progress.get("lastSentenceId")
     merged["lastSentenceIndex"] = progress.get("lastSentenceIndex", 0)
     merged["disable_br"] = bool(progress.get("disable_br"))
-    prog_file = pdf_progress_path(doc_id)
-    try:
-        merged["lastAccessed"] = prog_file.stat().st_mtime * 1000 if prog_file.exists() else 0
-    except OSError:
-        merged["lastAccessed"] = 0
+    merged["lastAccessed"] = int(progress.get("lastAccessed") or 0)
+    merged["camera"] = load_pdf_camera(doc_id)
     return merged
 
 
@@ -1512,14 +1580,18 @@ def list_pdf_catalog() -> List[Dict[str, Any]]:
         return []
     items: List[Dict[str, Any]] = []
     try:
-        for folder in metadata_dir.iterdir():
-            if not folder.is_dir():
-                continue
+        entries = list(metadata_dir.iterdir())
+    except Exception:
+        return items
+    for folder in entries:
+        if not folder.is_dir():
+            continue
+        try:
             item = pdf_catalog_item(folder.name)
             if item:
                 items.append(item)
-    except Exception:
-        return items
+        except Exception as exc:
+            print(f"[LIBRARY] Skipping unreadable PDF sidecar {folder.name}: {exc}")
     return items
 
 
@@ -1539,11 +1611,7 @@ def _save_catalog(books: List[Dict[str, Any]]) -> None:
 
 
 def migrate_peek_sidecars() -> None:
-    """Move leftover metadata/*.json files into userdata/library/<id>/info.json.
-
-    Remaining library.json PDF/legacy rows are handled by migrate_pdf_sidecars(),
-    which deletes library.json after every row has a sidecar.
-    """
+    """Move leftover `metadata/*.json` files into `userdata/library/<id>/info.json`."""
     library_dir.mkdir(parents=True, exist_ok=True)
     books = _load_catalog()
     by_id = {str(row.get("id")): row for row in books if row.get("id")}
@@ -1572,20 +1640,22 @@ def migrate_peek_sidecars() -> None:
                     print(f"[LIBRARY] Failed moving metadata for {doc_id}: {exc}")
                     continue
             row = by_id.get(doc_id) or {}
-            if not book_progress_path(doc_id).exists():
-                save_book_progress(doc_id, row, rotate_old=False)
+            if not book_progress_db_path(doc_id).exists():
+                if not progress_db.migrate_sidecar_json(book_sidecar_dir(doc_id), doc_id, allow_shelf=True):
+                    save_book_progress(doc_id, row)
 
     for row in books:
         doc_id = str(row.get("id") or "")
         if not doc_id:
             continue
         if book_info_path(doc_id).exists() or row.get("source_path") or row.get("path"):
-            if book_info_path(doc_id).exists() and not book_progress_path(doc_id).exists():
-                save_book_progress(doc_id, row, rotate_old=False)
+            if book_info_path(doc_id).exists() and not book_progress_db_path(doc_id).exists():
+                if not progress_db.migrate_sidecar_json(book_sidecar_dir(doc_id), doc_id, allow_shelf=True):
+                    save_book_progress(doc_id, row)
 
 
 def retire_library_json() -> None:
-    """Delete userdata/library.json once every catalog row has a sidecar folder."""
+    """Delete `userdata/library.json` once every catalog row has a sidecar folder."""
     if not library_file.exists():
         return
     books = _load_catalog()
@@ -1611,7 +1681,7 @@ def retire_library_json() -> None:
 
 
 def migrate_pdf_sidecars() -> None:
-    """Split leftover library.json PDF/legacy rows into metadata/<id>/info.json + progress.json."""
+    """Split leftover `library.json` PDF/legacy rows into `metadata/<id>/info.json + progress.db`."""
     metadata_dir.mkdir(parents=True, exist_ok=True)
     books = _load_catalog()
     for row in books:
@@ -1625,16 +1695,17 @@ def migrate_pdf_sidecars() -> None:
         try:
             if not is_pdf_sidecar_book(doc_id):
                 upsert_pdf_sidecar(row)
-            elif not pdf_progress_path(doc_id).exists():
-                _, progress = split_pdf_sidecar_row(row, doc_id)
-                save_book_progress(doc_id, progress, rotate_old=False, kind="pdf")
+            elif not pdf_progress_db_path(doc_id).exists():
+                if not progress_db.migrate_sidecar_json(pdf_sidecar_dir(doc_id), doc_id, allow_shelf=False):
+                    _, progress = split_pdf_sidecar_row(row, doc_id)
+                    save_book_progress(doc_id, progress, kind="pdf")
         except Exception as exc:
             print(f"[LIBRARY] Failed migrating PDF sidecar for {doc_id}: {exc}")
     retire_library_json()
 
 
 def delete_library_book(doc_id: str) -> bool:
-    """Remove peek sidecar, PDF sidecar, and extracted content under userdata/content/<id>/."""
+    """Remove peek sidecar, PDF sidecar, and extracted content under `userdata/content/<id>/`."""
     found = is_peek_book(doc_id) or is_pdf_sidecar_book(doc_id)
     book_dir = content_dir / doc_id
     if book_dir.exists():
@@ -1657,22 +1728,7 @@ def delete_library_book(doc_id: str) -> bool:
 # Master Manifest Interceptor ("Save Only What We Plan")
 # ---------------------------------------------------------------------------
 
-
-def _spine_page_index(spine: Optional[List[str]], href_or_file: str) -> int:
-    if not href_or_file:
-        return -1
-    base = posixpath.basename(str(href_or_file).split("#")[0].split("?")[0]).lower()
-    if not base:
-        return -1
-    for idx, item in enumerate(spine or []):
-        if posixpath.basename(item).lower() == base:
-            return idx
-    return -1
-
-
-# info.json keeps source facts only. Derived TOC inputs are rebuilt in RAM.
 _DERIVED_META_KEYS = ("known_toc_titles", "rich_toc_map")
-# Server-side note replay data; the reader frontend never needs it.
 _PRIVATE_META_KEYS = ("refn_ops",)
 
 
@@ -1686,11 +1742,11 @@ def book_info_fingerprint(meta: Dict[str, Any]) -> str:
 
 def public_book_meta(meta: Dict[str, Any]) -> Dict[str, Any]:
     hidden = _DERIVED_META_KEYS + _PRIVATE_META_KEYS
-    return {key: value for key, value in meta.items() if key not in hidden}
+    return copy.deepcopy({key: value for key, value in meta.items() if key not in hidden})
 
 
 def meta_maps_need_rebuild(meta: Optional[Dict[str, Any]]) -> bool:
-    """Rebuild only when a stored map is missing or was written by an older detector."""
+    """Rebuild only when a stored map is missing or written by an older parser/detector version."""
     if not meta or not meta.get("reader_pages_filtered"):
         return True
     if not isinstance(meta.get("chapter_images"), dict) or not isinstance(meta.get("toc_map"), list):
@@ -1707,23 +1763,51 @@ _IMG_SRC_RE = re.compile(
 )
 
 
-def _chapter_image_names(raw: Optional[bytes]) -> List[str]:
+def _chapter_image_ids(
+    raw: Optional[bytes],
+    chapter_href: str,
+    image_map: Dict[str, str],
+) -> List[str]:
+    """Extract resolved `image_map` IDs referenced in raw chapter HTML."""
     if not raw:
         return []
-    matches = _IMG_SRC_RE.findall(raw.decode("utf-8", errors="ignore"))
-    return list(dict.fromkeys(
-        posixpath.basename(m.split("#")[0].split("?")[0]) for m in matches if m.strip()
-    ))
+    html_dir = posixpath.dirname(chapter_href)
+    found: List[str] = []
+    seen = set()
+    for m in _IMG_SRC_RE.findall(decode_xhtml(raw)):
+        raw_ref = m.strip()
+        if not raw_ref or raw_ref.lower().startswith(("data:", "http://", "https://")):
+            continue
+        ref = urllib.parse.unquote(raw_ref.split("#", 1)[0].split("?", 1)[0].strip()).strip()
+        if not ref:
+            continue
+        if ref.startswith("/"):
+            resolved = posixpath.normpath(ref).lstrip("/")
+        else:
+            resolved = posixpath.normpath(posixpath.join(html_dir, ref)).lstrip("/")
+        matched = resolve_image_map_entry(image_map, resolved) or resolve_image_map_entry(
+            image_map, posixpath.basename(resolved)
+        )
+        img_id = matched[0] if matched else sanitize_image_id(resolved)
+        if img_id and img_id not in seen:
+            found.append(img_id)
+            seen.add(img_id)
+    return found
 
 
-def _read_toc_markup(cpp_manifest: Dict[str, Any], htmls: Dict[str, bytes], epub_path: Path) -> str:
+def _read_toc_markup(
+    cpp_manifest: Dict[str, Any],
+    htmls: Dict[str, bytes],
+    epub_path: Path,
+) -> str:
     toc_file = cpp_manifest.get("toc_file", "")
     if not toc_file:
         return ""
-    if toc_file in htmls:
-        return htmls[toc_file].decode("utf-8", errors="ignore")
+    raw = _raw_for_href(htmls, toc_file)
+    if raw is not None:
+        return decode_xhtml(raw)
     try:
-        return call_peeker_single(epub_path, toc_file).decode("utf-8", errors="ignore")
+        return decode_xhtml(call_peeker_single(epub_path, toc_file))
     except Exception:
         return ""
 
@@ -1733,11 +1817,7 @@ def intercept_manifest(
     epub_path: Path,
     doc_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Build userdata/library/<doc_id>/info.json from the C++ manifest and one HTML
-    stream: reader spine, image/TOC maps, and the whole-book note analysis.
-    Zero image files and zero chapter files are extracted to disk.
-    """
+    """Build `userdata/library/<doc_id>/info.json` from C++ manifest + one HTML stream."""
     doc_id = doc_id or str(uuid.uuid4())
     epub_path = Path(epub_path).resolve()
 
@@ -1752,9 +1832,13 @@ def intercept_manifest(
             htmls = call_peeker_stream_html(epub_path)
         except Exception as e:
             print(f"[Peeker] HTML stream error during manifest interception: {e}")
-    spine = filter_reader_spine(spine, htmls)
 
-    toc_map = parse_epub_toc({**cpp_manifest, "spine": spine}, _read_toc_markup(cpp_manifest, htmls, epub_path))
+    spine = filter_reader_spine(spine, htmls, _raw_for_href)
+    toc_map = parse_epub_toc(
+        {**cpp_manifest, "spine": spine},
+        _read_toc_markup(cpp_manifest, htmls, epub_path),
+    )
+
     try:
         footnotes, refn_ops = analyze_book(htmls, spine, pre_parse_clean)
     except Exception as e:
@@ -1772,7 +1856,10 @@ def intercept_manifest(
         "totalPages": len(spine),
         "spine": spine,
         "image_map": image_map,
-        "chapter_images": {str(idx): _chapter_image_names(_raw_for_href(htmls, href)) for idx, href in enumerate(spine)},
+        "chapter_images": {
+            str(idx): _chapter_image_ids(_raw_for_href(htmls, href), href, image_map)
+            for idx, href in enumerate(spine)
+        },
         "toc_map": toc_map,
         "footnotes": footnotes,
         "refn_ops": refn_ops,
@@ -1784,10 +1871,10 @@ def intercept_manifest(
     }
 
     save_book_info(doc_id, metadata)
-    if not book_progress_path(doc_id).exists():
-        save_book_progress(doc_id, empty_book_progress(doc_id), rotate_old=False)
+    if not book_progress_db_path(doc_id).exists():
+        if not progress_db.migrate_sidecar_json(book_sidecar_dir(doc_id), doc_id, allow_shelf=True):
+            save_book_progress(doc_id, empty_book_progress(doc_id))
 
-    # Register in memory session (reuse the HTML stream already sitting in RAM)
     session = memory_manager.register_session(doc_id, metadata)
     if htmls:
         with memory_manager._lock:
@@ -1803,10 +1890,7 @@ def intercept_chapter(
     chapter_idx: int,
     doc_id: Optional[str] = None,
 ) -> str:
-    """
-    In-memory Selectolax normalization for a single chapter (peek.md §4).
-    When doc_id is provided, caches the result in HybridMemoryManager (Tier 1).
-    """
+    """In-memory DOM-first normalization for a single chapter (caches in RAM when `doc_id` set)."""
     if doc_id is not None:
         return memory_manager.get_or_intercept_chapter(
             doc_id=doc_id,
@@ -1819,408 +1903,34 @@ def intercept_chapter(
     return cleaned_html
 
 
-def _image_size_from_bytes(data: Optional[bytes]) -> Tuple[int, int]:
-    """Same header parse as library.get_image_size, from RAM bytes."""
-    if not data:
-        return 0, 0
-    try:
-        if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
-            w, h = struct.unpack(">LL", data[16:24])
-            return int(w), int(h)
-        if data.startswith((b"GIF87a", b"GIF89a")) and len(data) >= 10:
-            w, h = struct.unpack("<HH", data[6:10])
-            return int(w), int(h)
-        if data.startswith(b"\xff\xd8"):
-            i = 2
-            while i < len(data):
-                while i < len(data) and data[i] == 0xFF:
-                    i += 1
-                if i >= len(data):
-                    break
-                marker = data[i]
-                i += 1
-                if 0xC0 <= marker <= 0xC3 and i + 6 < len(data):
-                    h = (data[i + 3] << 8) + data[i + 4]
-                    w = (data[i + 5] << 8) + data[i + 6]
-                    return int(w), int(h)
-                if i + 1 >= len(data):
-                    break
-                length = (data[i] << 8) + data[i + 1]
-                i += length
-    except Exception:
-        pass
-    return 0, 0
-
-
-def peek_classify_ornament(filename: str, data: Optional[bytes], count: int) -> Dict[str, Any]:
-    """library.classify_ornament_image using peeked bytes instead of a disk file."""
-    clues = re.split(r"[^a-zA-Z0-9]", str(filename).lower())
-    shape = "●"
-    if "circle" in clues:
-        shape = "●"
-    elif "box" in clues or "square" in clues:
-        shape = "■"
-    elif "star" in clues:
-        shape = "★"
-    elif "diamond" in clues or "orn" in clues:
-        shape = "◆"
-    elif "triangle" in clues:
-        shape = "▼"
-
-    kw_match = any(keyword in clues for keyword in ORNAMENT_KEYWORDS)
-    w, h = _image_size_from_bytes(data)
-    symbol_count = 1
-    is_symbolic = False
-    if kw_match:
-        is_symbolic = True
-        nums = re.findall(r"\d+", str(filename))
-        if nums:
-            symbol_count = int(nums[-1])
-        elif h and h > 0:
-            symbol_count = max(1, round(w / h))
-    elif h and 0 < h < 150 and w < 1000:
-        if w / h >= 1.5:
-            is_symbolic = True
-            symbol_count = max(1, round(w / h))
-    if is_symbolic:
-        symbol_count = min(15, max(1, symbol_count))
-        return {"kind": "symbols", "text": "".join([shape] * symbol_count)}
-    if w and h and w <= 150 and h <= 150 and count > 5:
-        return {"kind": "wrap"}
-    if count > 5 and not (w and h):
-        return {"kind": "wrap"}
-    return {"kind": "skip"}
-
-
-def load_master_css(epub_path: Optional[str], css_names: Optional[List[str]]) -> str:
-    if not epub_path or not css_names:
-        return ""
-    parts: List[str] = []
-    for name in css_names:
-        try:
-            raw = call_peeker_single(epub_path, name)
-            parts.append(raw.decode("utf-8", errors="ignore"))
-        except Exception:
-            continue
-    return "\n".join(parts)
-
-
-def _peek_image_bytes(doc_id: str, img_id: str, zip_path: str, epub_path: Optional[str]) -> Optional[bytes]:
-    cached = memory_manager.get_cached_image(doc_id, img_id)
-    if cached:
-        return cached
-    if not epub_path or not zip_path:
-        return None
-    try:
-        data = call_peeker_single(epub_path, zip_path)
-        memory_manager.cache_image(doc_id, img_id, data)
-        return data
-    except Exception:
-        return None
-
-
-def peek_css_scene_break_inner(
-    class_name: str,
-    count: int,
-    master_css: str,
-    image_map: Dict[str, str],
-    doc_id: str,
-    epub_path: Optional[str],
-) -> Optional[str]:
-    """Same CSS ornament resolution as library.css_scene_break_inner, RAM images."""
-    pattern = r"\." + re.escape(class_name) + r"\s*\{([^}]+)\}"
-    matches = re.findall(pattern, master_css or "")
-    for block in matches:
-        block_lower = block.lower()
-        if not any(keyword in block_lower for keyword in CSS_ORNAMENT_KEYWORDS):
-            continue
-        url = first_css_url(block)
-        if url:
-            matched = resolve_image_map_entry(image_map, url) or resolve_image_map_entry(
-                image_map, posixpath.basename(url)
-            )
-            if matched:
-                img_id, zip_path = matched
-                data = _peek_image_bytes(doc_id, img_id, zip_path, epub_path)
-                classified = peek_classify_ornament(img_id, data, count)
-                if classified["kind"] == "symbols":
-                    return classified["text"]
-                src = f"/api/library/image/{doc_id}/{urllib.parse.quote(img_id)}"
-                return epub_image_html(src, "eager")
-            return "◆ ◆ ◆"
-        return "◆ ◆ ◆"
-    return None
-
-
-def peek_process_css_scene_breaks(
-    pages: List[str],
-    master_css: str,
-    image_map: Dict[str, str],
-    doc_id: str,
-    epub_path: Optional[str],
-) -> List[str]:
-    """library.process_css_scene_breaks: count empty classes across ALL pages, then convert."""
-    if not pages:
-        return pages
-    class_counts: Dict[str, int] = {}
-    for page_html in pages:
-        tree = HTMLParser(page_html)
-        for tag in tree.css("hr, div, p, span"):
-            if not tag.text(strip=True) and not tag.css_first("img, image, svg"):
-                classes = (tag.attributes or {}).get("data-orig-class", "").split()
-                for class_name in classes:
-                    class_counts[class_name] = class_counts.get(class_name, 0) + 1
-
-    confirmed_classes: Dict[str, str] = {}
-    if master_css:
-        for class_name, count in class_counts.items():
-            if count < 4:
-                continue
-            inner = peek_css_scene_break_inner(
-                class_name, count, master_css, image_map, doc_id, epub_path
-            )
-            if inner is not None:
-                confirmed_classes[class_name] = inner
-
-    new_pages: List[str] = []
-    for page_html in pages:
-        if "<hr" not in page_html and "data-orig-class=" not in page_html:
-            new_pages.append(page_html)
-            continue
-        tree = HTMLParser(page_html)
-        modified = False
-        blocks = nodes_in_document_order(
-            tree,
-            ("h1", "h2", "h3", "h4", "h5", "h6",
-             "p", "div", "span", "hr", "img", "image", "svg"),
-        )
-        for i, tag in enumerate(blocks):
-            if tag.tag not in ["hr", "div", "p", "span"]:
-                continue
-            if tag.text(strip=True) or tag.css_first("img, image, svg"):
-                continue
-            classes = (tag.attributes or {}).get("data-orig-class", "").split()
-            inner = next((confirmed_classes[c] for c in classes if c in confirmed_classes), None)
-            if inner is None or not sandwich_allows_scene_break(blocks, i):
-                continue
-            replace_with_html(tag, f"{scene_break_open_tag(tag)}{inner}</s>")
-            modified = True
-        if strip_scene_break_inner_wrappers(tree):
-            modified = True
-        if modified:
-            target = tree.body or tree.root
-            page_str = (target.html if target else tree.html) or ""
-            page_str = re.sub(r">\s*\n+\s*<", "><", page_str)
-        else:
-            page_str = page_html
-        page_str = re.sub(r'\s*data-orig-class="[^"]*"', "", page_str)
-        page_str = re.sub(r"\s*data-orig-class='[^']*'", "", page_str)
-        new_pages.append(page_str)
-    return new_pages
-
-
-_LOCAL_ORNAMENT_CLASS_HINTS = frozenset({
-    "ornament", "fleuron", "decoration", "divider", "scenebreak",
-})
-
-
-def _wrap_image_scene_break(tag, chars: str) -> bool:
-    """Replace an ornament image (and empty wrappers) with a clean <s>…</s>."""
-    top_node = climb_empty_ornament_wrapper(tag)
-    if top_node is None or top_node.parent is None:
-        return False
-    open_tag = ornament_scene_break_open_tag(top_node, tag)
-    if chars == "@@S_WRAP@@":
-        _drop_scene_break_target_ids(tag)
-        inner = tag.html or ""
-    else:
-        inner = html.escape(chars)
-    replace_with_html(top_node, f"{open_tag}{inner}</s>")
-    return True
-
-
-def wrap_local_ornament_images(tree: HTMLParser) -> bool:
-    """Wrap publisher-marked ornament images in <s> before the whole-book count pass."""
-    blocks = nodes_in_document_order(
-        tree,
-        ("h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "span", "img", "image"),
-    )
-    wrapped = False
-    for i, tag in enumerate(blocks):
-        if tag.tag not in ("img", "image") or tag.parent is None:
-            continue
-        if find_parent(tag, "s") or find_parent(tag, HEADING_TAGS):
-            continue
-        orig = (tag.attributes or {}).get("data-orig-class", "") or ""
-        hints = {part for part in re.split(r"[^a-zA-Z0-9]", orig.lower()) if part}
-        if not (hints & _LOCAL_ORNAMENT_CLASS_HINTS):
-            continue
-        if not sandwich_allows_scene_break(blocks, i):
-            continue
-        try:
-            if _wrap_image_scene_break(tag, "@@S_WRAP@@"):
-                wrapped = True
-        except Exception as e:
-            print(f"[Memories] Local ornament wrap failed: {e}")
-    if wrapped:
-        strip_scene_break_inner_wrappers(tree)
-    return wrapped
-
-
-def peek_process_image_scene_breaks(
-    pages: List[str],
-    image_map: Dict[str, str],
-    doc_id: str,
-    epub_path: Optional[str],
-) -> List[str]:
-    """library.process_image_scene_breaks: count repeated images across ALL pages."""
-    if not pages:
-        return pages
-    src_prefix = f"/api/library/image/{doc_id}/"
-    symbol_map: Dict[str, str] = {}
-    src_counts: Dict[str, int] = {}
-    for page_html in pages:
-        tree = HTMLParser(page_html)
-        for img in tree.css("img, image"):
-            if find_parent(img, "s"):
-                continue
-            src = (img.attributes or {}).get("src", "")
-            if src.startswith(src_prefix):
-                src_counts[src] = src_counts.get(src, 0) + 1
-
-    for src, count in src_counts.items():
-        assigned_id = urllib.parse.unquote(src.replace(src_prefix, ""))
-        matched = resolve_image_map_entry(image_map, assigned_id)
-        if not matched:
-            continue
-        img_id, zip_path = matched
-        data = _peek_image_bytes(doc_id, img_id, zip_path, epub_path)
-        classified = peek_classify_ornament(img_id, data, count)
-        if classified["kind"] == "symbols":
-            symbol_map[src] = classified["text"]
-        elif classified["kind"] == "wrap":
-            symbol_map[src] = "@@S_WRAP@@"
-
-    if not symbol_map:
-        return pages
-
-    new_pages: List[str] = []
-    for page_html in pages:
-        if not any(src in page_html for src in symbol_map):
-            new_pages.append(page_html)
-            continue
-        tree = HTMLParser(page_html)
-        blocks = nodes_in_document_order(
-            tree,
-            ("h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "span", "img", "image"),
-        )
-        for i, tag in enumerate(blocks):
-            if tag.tag not in ["img", "image"] or tag.parent is None:
-                continue
-            src = (tag.attributes or {}).get("src", "")
-            if src not in symbol_map:
-                continue
-            if find_parent(tag, "s") or find_parent(tag, HEADING_TAGS):
-                continue
-            if not sandwich_allows_scene_break(blocks, i):
-                continue
-            chars = symbol_map[src]
-            try:
-                _wrap_image_scene_break(tag, chars)
-            except Exception as e:
-                print(f"[Memories] Image scene-break wrap failed: {e}")
-        strip_scene_break_inner_wrappers(tree)
-        target = tree.body or tree.root
-        page_str = (target.html if target else tree.html) or ""
-        new_pages.append(re.sub(r">\s*\n+\s*<", "><", page_str))
-    return new_pages
-
-
-def stamp_peek_toc_targets(pages: List[str], toc_map: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Write target_tts_id onto toc_map for filled pages only (TOC camera)."""
-    if not toc_map or not pages:
-        return toc_map
-    work = [dict(item) for item in toc_map]
-    try:
-        assign_toc_target_ids(pages, work)
-    except Exception as e:
-        print(f"[Memories] assign_toc_target_ids failed: {e}")
-        return toc_map
-    for src, dst in zip(work, toc_map):
-        try:
-            pidx = int(dst.get("page_index", -1))
-        except (TypeError, ValueError):
-            continue
-        html = pages[pidx] if 0 <= pidx < len(pages) else ""
-        if html:
-            dst["target_tts_id"] = src.get("target_tts_id")
-    return toc_map
-
-
-def apply_peek_book_passes(
-    pages: List[str],
-    meta: Dict[str, Any],
-    session: Dict[str, Any],
-) -> List[str]:
-    """Unzip whole-book post-passes: CSS/image scene-break counts, cleanup, lazy/eager."""
-    if not pages:
-        return pages
-    doc_id = str(meta.get("id") or "")
-    epub_path = meta.get("source_path") or meta.get("path")
-    image_map = meta.get("image_map") or {}
-    master_css = session.get("master_css")
-    if not master_css:
-        master_css = load_master_css(epub_path, meta.get("css") or [])
-        session["master_css"] = master_css
-    try:
-        pages = peek_process_css_scene_breaks(pages, master_css, image_map, doc_id, epub_path)
-    except Exception as e:
-        print(f"[Memories] CSS scene-break pass failed: {e}")
-    try:
-        pages = peek_process_image_scene_breaks(pages, image_map, doc_id, epub_path)
-    except Exception as e:
-        print(f"[Memories] Image scene-break pass failed: {e}")
-    try:
-        pages = clean_scene_break_contents(pages)
-    except Exception as e:
-        print(f"[Memories] Scene-break cleanup failed: {e}")
-    try:
-        pages = apply_image_loading(pages)
-    except Exception as e:
-        print(f"[Memories] Image loading pass failed: {e}")
-    return pages
-
-
 # ---------------------------------------------------------------------------
 # Backward-Compatible Full Content Synthesizer
 # ---------------------------------------------------------------------------
+
 def synthesize_full_content(
     doc_id: str,
     meta: Dict[str, Any],
     peeker_caller_fn: Any,
 ) -> Dict[str, Any]:
-    """
-    Synthesizes the exact { pages, toc_map, image_map } payload expected by
-    the legacy library.js / selectDocument() call completely in RAM.
-    Zero files written to disk.
-    """
-    session = memory_manager.get_session(doc_id) or memory_manager.register_session(doc_id, meta)
-    spine = meta.get("spine", [])
+    """Synthesize `{ pages, toc_map, metadata, image_map }` completely in RAM."""
+    session = memory_manager.attach_meta(doc_id, meta)
 
     with memory_manager._lock:
+        spine = list(meta.get("spine", []) or [])
         buffered_count = len(session["chapters"])
         status = session.get("status")
+        epub_path = meta.get("source_path") or meta.get("path")
 
-    epub_path = meta.get("source_path") or meta.get("path")
     if buffered_count < len(spine) and not source_epub_is_present(epub_path):
         raise FileNotFoundError("Book missing from path")
 
-    # Join the in-flight Tier 2 worker instead of decompressing the book twice.
+    # Join in-flight Tier 2 worker instead of decompressing twice.
     if buffered_count < len(spine):
         if status != "buffering":
             memory_manager.start_background_text_buffer(doc_id, meta, peeker_caller_fn)
         memory_manager.wait_for_text_buffer(doc_id, timeout=120.0)
         with memory_manager._lock:
+            spine = list(meta.get("spine", []) or [])
             buffered_count = len(session["chapters"])
             status = session.get("status")
 
@@ -2230,9 +1940,9 @@ def synthesize_full_content(
         raise FileNotFoundError("Book missing from path")
 
     if buffered_count < len(spine):
-        # Worker timed out or failed: fill remaining chapters on this thread.
+        # Worker timed out or errored: fill remaining chapters synchronously on this thread.
         with memory_manager._lock:
-            all_raw_htmls = session.get("raw_htmls") or {}
+            all_raw_htmls = dict(session.get("raw_htmls") or {})
         if len(all_raw_htmls) < len(spine):
             all_raw_htmls = peeker_caller_fn(epub_path, mode="html")
             with memory_manager._lock:
@@ -2242,69 +1952,46 @@ def synthesize_full_content(
                 if idx in session["chapters"]:
                     continue
             raw_bytes = _raw_for_href(all_raw_htmls, href)
-            if raw_bytes:
+            if raw_bytes is None and epub_path:
+                try:
+                    raw_bytes = call_peeker_single(epub_path, href)
+                except Exception:
+                    raw_bytes = None
+            if raw_bytes is not None:
                 cleaned, ch_imgs = memory_manager._run_chapter_pipeline(
                     raw_bytes,
                     href,
                     meta,
                     next_has_header=_spine_next_has_header(spine, idx, all_raw_htmls),
+                    session=session,
                 )
                 with memory_manager._lock:
                     session["chapters"][idx] = cleaned
 
-                # Preload initial chapter images into RAM
                 if (idx == 0 or idx == meta.get("currentPage", 0)) and ch_imgs and epub_path:
                     for img_id, zip_path in ch_imgs:
-                        if not memory_manager.get_cached_image(doc_id, img_id):
+                        if memory_manager.get_cached_image_exact(doc_id, img_id) is None:
                             try:
                                 img_bytes = call_peeker_single(epub_path, zip_path)
                                 memory_manager.cache_image(doc_id, img_id, img_bytes)
                             except Exception:
                                 pass
+            elif source_epub_is_present(epub_path):
+                with memory_manager._lock:
+                    session["chapters"][idx] = "<p>[Missing Chapter]</p>"
 
-    with memory_manager._lock:
-        compact_empty_reader_pages(meta, session)
-        spine = meta.get("spine", []) or []
-        pages = [
-            session["chapters"].get(i, "<p>[Missing Chapter]</p>")
-            for i in range(len(spine))
-        ]
-        passes_done = bool(session.get("book_passes"))
-
-    # The Tier 2 worker already ran the whole-book passes on these pages.
-    if not passes_done:
-        pages = apply_peek_book_passes(pages, meta, session)
-    toc_map = stamp_peek_toc_targets(pages, meta.get("toc_map") or [])
-    meta["toc_map"] = toc_map
-
-    with memory_manager._lock:
-        for idx, html in enumerate(pages):
-            session["chapters"][idx] = html
-        session["meta"] = meta
-        session["book_passes"] = True
-        if len(session["chapters"]) >= len(meta.get("spine") or []):
-            session["status"] = "complete"
-            event = session.get("filled_event")
-            if event is not None:
-                event.set()
-
-    # Persist only when compaction, TOC targets or image ids changed the stored maps.
-    fingerprint = book_info_fingerprint(meta)
-    if fingerprint != session.get("saved_info"):
-        try:
-            save_book_info(doc_id, meta)
-            session["saved_info"] = fingerprint
-        except Exception as e:
-            print(f"[Memories] Failed to persist peek maps for {doc_id}: {e}")
+    pages, toc_map, public_meta, image_map_snapshot, language = (
+        memory_manager.finalize_book_session(doc_id, meta, session)
+    )
 
     return {
         "id": doc_id,
         "pages": pages,
         "toc_map": toc_map,
-        "metadata": public_book_meta(meta),
-        "image_map": meta.get("image_map", {}),
+        "metadata": public_meta,
+        "image_map": image_map_snapshot,
         "smart_start_page": 0,
-        "language": meta.get("language", "en"),
+        "language": language,
         "bookType": "epub",
         "is_peek": True,
     }

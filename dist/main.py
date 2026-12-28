@@ -31,6 +31,8 @@ class WindowApi:
         self._maximized = False
         self._fullscreen = False
         self._window_state = window_state
+        self._close_flushed = False
+        self._on_close_ready = None
 
     def set_window(self, window):
         self._window = window
@@ -179,6 +181,7 @@ class WindowApi:
         return {
             "maximized": is_max,
             "fullscreen": bool(fs),
+            "native_frame": bool(get_platform_driver().uses_native_frame()),
         }
 
     def is_maximized(self):
@@ -200,6 +203,14 @@ class WindowApi:
         return self._enter_fullscreen()
 
     def close(self):
+        self._close_flushed = True
+        on_ready = self._on_close_ready
+        if callable(on_ready):
+            try:
+                on_ready()
+                return
+            except Exception:
+                pass
         if self._window:
             def _do_close():
                 get_platform_driver().close(self._window)
@@ -212,17 +223,19 @@ class WindowApi:
             webbrowser.open(str(url))
 
     def start_native_move(self, screen_x: int = 0, screen_y: int = 0):
-        if not self._window or self._is_expanded():
+        driver = get_platform_driver()
+        if driver.uses_native_frame() or not self._window or self._is_expanded():
             return
-        get_platform_driver().start_move(self._window, screen_x, screen_y)
+        driver.start_move(self._window, screen_x, screen_y)
 
     def start_native_resize(self, edge: str, screen_x: int = 0, screen_y: int = 0):
-        if not self._window or self._is_expanded():
+        driver = get_platform_driver()
+        if driver.uses_native_frame() or not self._window or self._is_expanded():
             return
-        get_platform_driver().start_resize(self._window, edge, screen_x, screen_y)
+        driver.start_resize(self._window, edge, screen_x, screen_y)
 
     def start_titlebar_drag(self, screen_x: int, screen_y: int, client_x: int, client_y: int, current_width: int = 0):
-        if not self._window:
+        if get_platform_driver().uses_native_frame() or not self._window:
             return
 
         is_fs = native_is_fullscreen(self._window)
@@ -342,6 +355,7 @@ def main():
     bounds = window_state.get_initial_bounds()
     print(f"[WINDOW] Restoring bounds from {window_state.config_path}")
 
+    native_frame = get_platform_driver().uses_native_frame()
     try:
         window = webview.create_window(
             "LocalReader Plus",
@@ -354,7 +368,7 @@ def main():
             maximized=False,
             background_color="#000000",
             min_size=(500, 500),
-            frameless=True,
+            frameless=not native_frame,
             easy_drag=False, # Didn't know why it not work but anyway it fixed by code
             shadow=True,
             resizable=True,
@@ -400,13 +414,63 @@ def main():
         def on_chrome_state():
             window_state.debounce_save(window)
 
+        _close_lock = threading.Lock()
+        _close_flush_started = False
+
         def on_closing():
+            nonlocal _close_flush_started
             window_state.save_immediate(window)
 
+            with _close_lock:
+                if api._close_flushed:
+                    return None
+                if _close_flush_started:
+                    # Second close request (e.g. rapid Alt+F4): never trap the user.
+                    api._close_flushed = True
+                    return None
+                _close_flush_started = True
+
+            # Cancel the initial OS close so WebView2 stays alive while JS awaits actual
+            # HTTP 200 progress/camera commits and calls `pywebview.api.close()` (600ms cap).
+            _close_triggered = threading.Event()
+
+            def _complete_close():
+                if _close_triggered.is_set():
+                    return
+                _close_triggered.set()
+                api._on_close_ready = None
+                try:
+                    watchdog.cancel()
+                except Exception:
+                    pass
+                with _close_lock:
+                    api._close_flushed = True
+                try:
+                    get_platform_driver().close(window)
+                except Exception:
+                    pass
+
+            watchdog = threading.Timer(0.6, _complete_close)
+            watchdog.daemon = True
+            api._on_close_ready = _complete_close
+            watchdog.start()
+
+            def _flush_reader():
+                started = False
+                try:
+                    started = bool(
+                        window.evaluate_js("window.__lrFlushAndClose ? window.__lrFlushAndClose() : false")
+                    )
+                except Exception:
+                    started = False
+                if not started:
+                    _complete_close()
+
+            threading.Thread(target=_flush_reader, daemon=True, name="close-flush").start()
+            return False
+
         def on_closed():
-            global _server
-            if _server:
-                _server.should_exit = True
+            pass
 
         _sigint_count = 0
 
@@ -463,9 +527,12 @@ def main():
         sys.exit(1)
 
     print("\n[EXIT] Shutting down...")
+    # Brief grace window so any final beforeunload / on_closing sendBeacon reaches Uvicorn
+    # before the server stops accepting connections and drains in-flight SQLite commits.
+    time.sleep(0.15)
     if _server:
         _server.should_exit = True
-    time.sleep(0.2)
+    server_thread.join(timeout=1.5)
     os._exit(0)
 
 if __name__ == "__main__":

@@ -7,6 +7,10 @@ from pathlib import Path
 class BasePlatformDriver:
     """Base interface for OS-specific window chrome, movement, and state management."""
 
+    def uses_native_frame(self) -> bool:
+        """True when the OS provides a standard native titlebar and window frame (frameless=False)."""
+        return False
+
     def configure_engine(self) -> None:
         """Called at process startup before webview starts."""
         pass
@@ -226,9 +230,11 @@ def _native_hwnd(form):
 
 
 def _win32_left_button_down() -> bool:
-    """Physical left-button state, independent of WebView2's swallowed mouse-up."""
+    """Logical primary mouse button state (respects Windows swapped mouse buttons)."""
     import ctypes
-    return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+    user32 = ctypes.windll.user32
+    vk = 0x02 if user32.GetSystemMetrics(23) else 0x01  # SM_SWAPBUTTON -> VK_RBUTTON : VK_LBUTTON
+    return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 
 
 def _invoke_on_ui(form, fn):
@@ -311,11 +317,8 @@ class WindowsDriver(BasePlatformDriver):
                     except Exception:
                         pass
                     try:
-                        import ctypes
                         driver = get_platform_driver()
                         if hasattr(driver, "_native_shell_dll") and getattr(driver, "_native_hwnd", None):
-                            driver._native_shell_dll.HookChildWindows.argtypes = [ctypes.c_void_p]
-                            driver._native_shell_dll.HookChildWindows.restype = ctypes.c_bool
                             driver._native_shell_dll.HookChildWindows(driver._native_hwnd)
                     except Exception:
                         pass
@@ -396,74 +399,109 @@ class WindowsDriver(BasePlatformDriver):
         except Exception as e:
             print(f"[WINDOW] Focus return setup failed: {e}")
 
+    def _bind_shell_dll_exports(self, shell_dll, callback_type) -> None:
+        import ctypes
+
+        shell_dll.RegisterNativeDrop.argtypes = [ctypes.c_void_p, callback_type]
+        shell_dll.RegisterNativeDrop.restype = ctypes.c_bool
+        shell_dll.HookChildWindows.argtypes = [ctypes.c_void_p]
+        shell_dll.HookChildWindows.restype = ctypes.c_bool
+        shell_dll.UnregisterNativeDrop.argtypes = [ctypes.c_void_p]
+        shell_dll.UnregisterNativeDrop.restype = ctypes.c_bool
+
     def setup_drag_drop(self, window) -> None:
-        """Windows native OLE IDropTarget hook using native_shell.dll."""
+        """Windows native OLE IDropTarget hook using native_shell.dll (runs on UI STA thread)."""
         form = getattr(window, "native", None)
         if not form:
             return
-        try:
-            import ctypes
-            hwnd = _native_hwnd(form)
-            if not hwnd:
-                return
 
-            dll_path = Path(__file__).parent / "app" / "native_api" / "native_shell.dll"
-            if not dll_path.exists():
-                return
-
-            # Ensure Form accepts drops and child WebView2 control yields to Form drop target
-            try:
-                form.AllowDrop = True
-                for ctrl in getattr(form, "Controls", []):
-                    if hasattr(ctrl, "AllowExternalDrop"):
-                        ctrl.AllowExternalDrop = False
-                    if hasattr(ctrl, "AllowDrop"):
-                        ctrl.AllowDrop = False
-            except Exception:
-                pass
-
-            if getattr(self, "_native_shell_dll", None) and getattr(self, "_native_hwnd", None) == hwnd:
-                return
-
-            shell_dll = ctypes.CDLL(str(dll_path))
-
-            NATIVE_DROP_CALLBACK = ctypes.WINFUNCTYPE(None, ctypes.c_wchar_p)
-
-            def _on_file_dropped(file_path):
-                self._handle_native_file_dropped(window, file_path)
-
-            self._native_drop_cb = NATIVE_DROP_CALLBACK(_on_file_dropped)
-            shell_dll.RegisterNativeDrop.argtypes = [ctypes.c_void_p, NATIVE_DROP_CALLBACK]
-            shell_dll.RegisterNativeDrop.restype = ctypes.c_bool
-            success = shell_dll.RegisterNativeDrop(hwnd, self._native_drop_cb)
-
-            self._native_shell_dll = shell_dll
-            self._native_hwnd = hwnd
-            print(f"[NATIVE DROP] Windows OLE IDropTarget registered on HWND {hwnd}: {success}")
-
-            # Fast staggered child hook schedule to capture WebView2 at every stage of lifecycle
-            def _hook_children_staggered():
-                for delay in (0.05, 0.15, 0.35, 0.75, 1.5, 3.0):
-                    time.sleep(delay)
-                    try:
-                        shell_dll.HookChildWindows.argtypes = [ctypes.c_void_p]
-                        shell_dll.HookChildWindows.restype = ctypes.c_bool
-                        shell_dll.HookChildWindows(hwnd)
-                    except Exception:
-                        pass
-
-            threading.Thread(target=_hook_children_staggered, daemon=True).start()
-        except Exception as e:
-            print(f"[NATIVE DROP] Windows registration failed: {e}")
-
-    def teardown_drag_drop(self, window) -> None:
-        if hasattr(self, "_native_shell_dll") and getattr(self, "_native_hwnd", None):
+        def _do_setup():
             try:
                 import ctypes
-                self._native_shell_dll.UnregisterNativeDrop.argtypes = [ctypes.c_void_p]
-                self._native_shell_dll.UnregisterNativeDrop(self._native_hwnd)
-            except Exception:
-                pass
+                hwnd = _native_hwnd(form)
+                if not hwnd:
+                    return
+
+                dll_path = Path(__file__).parent / "app" / "native_api" / "native_shell.dll"
+                if not dll_path.exists():
+                    return
+
+                # Ensure Form accepts drops and child WebView2 control yields to Form drop target
+                try:
+                    form.AllowDrop = True
+                    for ctrl in getattr(form, "Controls", []):
+                        if hasattr(ctrl, "AllowExternalDrop"):
+                            ctrl.AllowExternalDrop = False
+                        if hasattr(ctrl, "AllowDrop"):
+                            ctrl.AllowDrop = False
+                except Exception:
+                    pass
+
+                if getattr(self, "_native_shell_dll", None) and getattr(self, "_native_hwnd", None) == hwnd:
+                    return
+
+                NATIVE_DROP_CALLBACK = ctypes.WINFUNCTYPE(None, ctypes.c_wchar_p)
+
+                def _on_file_dropped(file_path):
+                    self._handle_native_file_dropped(window, file_path)
+
+                shell_dll = getattr(self, "_native_shell_dll", None)
+                if shell_dll is None:
+                    shell_dll = ctypes.CDLL(str(dll_path))
+                self._bind_shell_dll_exports(shell_dll, NATIVE_DROP_CALLBACK)
+
+                self._native_drop_cb = NATIVE_DROP_CALLBACK(_on_file_dropped)
+                success = shell_dll.RegisterNativeDrop(hwnd, self._native_drop_cb)
+
+                self._native_shell_dll = shell_dll
+                self._native_hwnd = hwnd
+                print(f"[NATIVE DROP] Windows OLE IDropTarget registered on HWND {hwnd}: {success}")
+
+                prev_stop = getattr(self, "_drop_stop_event", None)
+                if prev_stop is not None:
+                    prev_stop.set()
+                stop_event = threading.Event()
+                self._drop_stop_event = stop_event
+
+                # Fast staggered child hook schedule dispatched onto the UI STA thread.
+                def _hook_children_staggered():
+                    for delay in (0.05, 0.15, 0.35, 0.75, 1.5, 3.0):
+                        if stop_event.wait(delay):
+                            return
+                        def _hook_once():
+                            if stop_event.is_set() or getattr(self, "_native_hwnd", None) != hwnd:
+                                return
+                            try:
+                                shell_dll.HookChildWindows(hwnd)
+                            except Exception:
+                                pass
+                        _invoke_on_ui(form, _hook_once)
+
+                threading.Thread(target=_hook_children_staggered, daemon=True).start()
+            except Exception as e:
+                print(f"[NATIVE DROP] Windows registration failed: {e}")
+
+        _invoke_on_ui(form, _do_setup)
+
+    def teardown_drag_drop(self, window) -> None:
+        stop_event = getattr(self, "_drop_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
+        form = getattr(window, "native", None)
+
+        def _do_teardown():
+            if hasattr(self, "_native_shell_dll") and getattr(self, "_native_hwnd", None):
+                hwnd = self._native_hwnd
+                self._native_hwnd = None
+                try:
+                    self._native_shell_dll.UnregisterNativeDrop(hwnd)
+                except Exception:
+                    pass
+
+        if form:
+            _invoke_on_ui(form, _do_teardown)
+        else:
+            _do_teardown()
 
     def _bind_snap_dll_exports(self, snap_dll) -> None:
         import ctypes
@@ -559,11 +597,11 @@ class WindowsDriver(BasePlatformDriver):
                 user32 = ctypes.windll.user32
                 pt = wintypes.POINT()
                 user32.GetCursorPos(ctypes.byref(pt))
-                lparam = (pt.y << 16) | (pt.x & 0xFFFF)
+                lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
                 user32.ReleaseCapture()
                 if not _win32_left_button_down():
                     return
-                user32.SendMessageW(hwnd, 0x00A1, 2, lparam)  # WM_NCLBUTTONDOWN, HTCAPTION = 2
+                user32.SendMessageW(hwnd, 0x00A1, 2, wintypes.LPARAM(lparam))  # WM_NCLBUTTONDOWN, HTCAPTION = 2
                 user32.ReleaseCapture()
             except Exception as e:
                 print(f"[WINDOW] Windows native drag failed: {e}")
@@ -607,11 +645,11 @@ class WindowsDriver(BasePlatformDriver):
                 user32 = ctypes.windll.user32
                 pt = wintypes.POINT()
                 user32.GetCursorPos(ctypes.byref(pt))
-                lparam = (pt.y << 16) | (pt.x & 0xFFFF)
+                lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
                 user32.ReleaseCapture()
                 if not _win32_left_button_down():
                     return
-                user32.SendMessageW(hwnd, 0x00A1, hit, lparam)  # WM_NCLBUTTONDOWN
+                user32.SendMessageW(hwnd, 0x00A1, hit, wintypes.LPARAM(lparam))  # WM_NCLBUTTONDOWN
                 user32.ReleaseCapture()
             except Exception as e:
                 print(f"[WINDOW] Windows native resize failed: {e}")
@@ -1050,30 +1088,14 @@ class LinuxDriver(BasePlatformDriver):
 
 
 class DarwinDriver(BasePlatformDriver):
-    """macOS implementation using Cocoa AppKit."""
+    """macOS implementation using Cocoa AppKit with a standard native window frame."""
+
+    def uses_native_frame(self) -> bool:
+        return True
 
     def setup_window(self, window) -> None:
-        native_win = getattr(window, "native", None)
-        if not native_win:
-            return
-        try:
-            # 1 = NSWindowStyleMaskTitled
-            # 2 = NSWindowStyleMaskClosable
-            # 4 = NSWindowStyleMaskMiniaturizable
-            # 8 = NSWindowStyleMaskResizable
-            # 32768 = NSWindowStyleMaskFullSizeContentView
-            mask = 1 | 2 | 4 | 8 | 32768
-            native_win.setStyleMask_(mask)
-            native_win.setTitlebarAppearsTransparent_(True)
-            native_win.setTitleVisibility_(1)  # NSWindowTitleHidden = 1
-
-            for btn_id in (0, 1, 2):  # Close, Miniaturize, Zoom buttons
-                btn = native_win.standardWindowButton_(btn_id)
-                if btn:
-                    btn.setHidden_(True)
-        except Exception as e:
-            print(f"[WINDOW] macOS borderless setup failed: {e}")
-
+        # Native macOS frame (frameless=False): Cocoa owns the titlebar, traffic lights,
+        # window dragging, safe screen bounds, and native edge resizing.
         # --- Native Drag and Drop Hook for macOS Cocoa / WebKit ---
         self.setup_drag_drop(window)
 
@@ -1090,8 +1112,22 @@ class DarwinDriver(BasePlatformDriver):
     def teardown_drag_drop(self, window) -> None:
         pass
 
+    def get_geometry(self, window):
+        if window is not None:
+            try:
+                x = getattr(window, "x", None)
+                y = getattr(window, "y", None)
+                w = getattr(window, "width", None)
+                h = getattr(window, "height", None)
+                if w is not None and h is not None:
+                    return x, y, w, h
+            except Exception:
+                pass
+        return super().get_geometry(window)
 
     def start_move(self, window, screen_x: int = 0, screen_y: int = 0) -> None:
+        if self.uses_native_frame():
+            return
         ns_win = getattr(window, "native", None)
         if not ns_win:
             return
@@ -1189,6 +1225,8 @@ class DarwinDriver(BasePlatformDriver):
         return super().is_maximized(window)
 
     def start_resize(self, window, edge: str, screen_x: int = 0, screen_y: int = 0) -> None:
+        if self.uses_native_frame():
+            return
         ns_win = getattr(window, "native", None)
         if not ns_win:
             return

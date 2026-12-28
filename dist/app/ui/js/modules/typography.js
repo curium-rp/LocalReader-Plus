@@ -3,6 +3,13 @@ import { renderIcons } from "./ui.js";
 import { bindHorizontalRenderState, layoutSpreads } from "./horizontal.js";
 import { bindRenderState, syncReaderGeometry } from "./reader-layout.js";
 import { state } from "./state.js";
+import {
+  createFontPickerController,
+  customFontStack,
+  ensureCustomFontLoaded,
+  isCustomFontValue,
+  refreshCustomFonts,
+} from "./custom-fonts.js";
 
 export const DEFAULT_RENDER = {
   font_family: "Georgia",
@@ -160,6 +167,7 @@ const MONO_HINTS = new Set([
 let renderState = { ...DEFAULT_RENDER };
 let saveTimer = null;
 let fontsCache = null;
+let fontPicker = null;
 
 export function getRenderState() {
   return renderState;
@@ -230,6 +238,7 @@ function fallbackFor(fontName) {
 
 export function fontStack(fontName) {
   const name = fontName || "Georgia";
+  if (isCustomFontValue(name)) return customFontStack(name);
   if (name === "serif" || name === "sans-serif" || name === "monospace") return name;
   const fallback = fallbackFor(name);
   return `"${name}", ${fallback}`;
@@ -241,46 +250,13 @@ function defaultFontFamily(detected) {
   return serifHit || detected[0] || "serif";
 }
 
-function fillFontSelect(preferred) {
-  const select = document.getElementById("fontFamilySelect");
-  if (!select) return;
-  const { os, detected, generics } = detectSystemFonts();
-  const chosen = preferred && (detected.includes(preferred) || generics.includes(preferred))
-    ? preferred
-    : defaultFontFamily(detected);
-
-  select.innerHTML = "";
-  const detectedGroup = document.createElement("optgroup");
-  detectedGroup.label = `System (${os})`;
-  detected.forEach((name) => {
-    const opt = document.createElement("option");
-    opt.value = name;
-    opt.textContent = name;
-    opt.style.fontFamily = fontStack(name);
-    detectedGroup.appendChild(opt);
-  });
-  if (detected.length) select.appendChild(detectedGroup);
-
-  const genericGroup = document.createElement("optgroup");
-  genericGroup.label = "Generic";
-  generics.forEach((name) => {
-    const opt = document.createElement("option");
-    opt.value = name;
-    opt.textContent = name;
-    genericGroup.appendChild(opt);
-  });
-  select.appendChild(genericGroup);
-
-  if (![...detected, ...generics].includes(chosen) && preferred) {
-    const opt = document.createElement("option");
-    opt.value = preferred;
-    opt.textContent = preferred;
-    select.appendChild(opt);
-    select.value = preferred;
-  } else {
-    select.value = chosen;
+function resolveInitialFontFamily(preferred) {
+  if (isCustomFontValue(preferred)) return preferred;
+  const { detected, generics } = detectSystemFonts();
+  if (preferred && (detected.includes(preferred) || generics.includes(preferred))) {
+    return preferred;
   }
-  renderState.font_family = select.value;
+  return defaultFontFamily(detected);
 }
 
 let marginEditingMode = null;
@@ -408,6 +384,9 @@ function t(path, fallback) {
 
 export function applyReaderTypography({ skipLayout = false } = {}) {
   const root = document.documentElement;
+  if (isCustomFontValue(renderState.font_family)) {
+    void ensureCustomFontLoaded(renderState.font_family).catch(() => {});
+  }
   root.style.setProperty("--reader-font-family", fontStack(renderState.font_family));
   root.style.setProperty("--reader-font-size", `${renderState.font_size}px`);
   root.style.setProperty("--reader-font-weight", String(renderState.font_weight || 400));
@@ -626,8 +605,7 @@ function syncControlUi() {
     twoPageToggle.setAttribute("aria-checked", twoPage ? "true" : "false");
   }
 
-  const fontSelect = document.getElementById("fontFamilySelect");
-  if (fontSelect && renderState.font_family) fontSelect.value = renderState.font_family;
+  fontPicker?.sync();
 
   ["h1", "h2", "h3"].forEach((level) => {
     const align = renderState[`${level}_align`];
@@ -720,10 +698,12 @@ export function openTypoMenu() {
   if (!menu) return;
   menu.classList.add("open");
   menu.setAttribute("aria-hidden", "false");
+  fontPicker?.sync({ snap: true });
   syncControlUi();
   positionTypoMenu();
   requestAnimationFrame(positionTypoMenu);
   renderIcons();
+  void fontPicker?.refresh();
 }
 
 function wireFloatMenu() {
@@ -741,15 +721,6 @@ function wireFloatMenu() {
 }
 
 function wireControls() {
-  const fontSelect = document.getElementById("fontFamilySelect");
-  if (fontSelect) {
-    fontSelect.onchange = () => {
-      renderState.font_family = fontSelect.value;
-      applyReaderTypography();
-      persistRender(true);
-    };
-  }
-
   const autoCollapseBtn = document.getElementById("sidebarAutoCollapseBtn");
   if (autoCollapseBtn) {
     autoCollapseBtn.onclick = (e) => {
@@ -1040,7 +1011,27 @@ export async function initTypography(fallbackFontSize) {
     renderState.font_size = parseInt(fallbackFontSize, 10) || renderState.font_size;
   }
 
-  fillFontSelect(renderState.font_family);
+  await refreshCustomFonts();
+  renderState.font_family = resolveInitialFontFamily(renderState.font_family);
+  if (isCustomFontValue(renderState.font_family)) {
+    // Load asynchronously so large fonts never delay initFalcoTypeBridge() or UI boot.
+    void ensureCustomFontLoaded(renderState.font_family).catch(() => {});
+  }
+
+  document.addEventListener("custom-font-loaded", () => applyReaderTypography());
+  fontPicker = createFontPickerController({
+    getFont: () => renderState.font_family,
+    setFont: (value) => {
+      renderState.font_family = value;
+      applyReaderTypography();
+      persistRender(true);
+    },
+    detectSystemFonts,
+    fontStack,
+    onFontsChanged: () => applyReaderTypography(),
+  });
+  fontPicker.wire();
+  fontPicker.sync({ snap: true });
   wireControls();
   wireFloatMenu();
   applyReaderTypography();
