@@ -40,7 +40,15 @@
 
 > Prefer a manual install, standard `.venv`, or global Python setup? See [`INSTALL.txt`](https://github.com/curium-rp/LocalReader-Plus/blob/main/INSTALL.txt).
 
-### macOS & Linux (`uv`)
+### macOS — Installer Script (Recommended)
+
+> **Note:** macOS has not been tested on physical hardware yet — minor issues may occur. See [`install.sh`](https://github.com/curium-rp/LocalReader-Plus/blob/main/install.sh) for details, or use the manual `uv` setup below.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/curium-rp/LocalReader-Plus/main/install.sh | sh
+```
+
+### macOS & Linux — Manual (`uv`)
 
 > **Note:** Linux has only been tested in VMware/WSL and macOS has not been tested on physical hardware yet — minor issues may occur. See [`INSTALL.txt`](https://github.com/curium-rp/LocalReader-Plus/blob/main/INSTALL.txt) for standard `.venv` instructions.
 
@@ -107,6 +115,10 @@ When `Active Hardware Linked` shows **`CUDA`**, GPU acceleration is active. See 
 <br>
 
 - **Windows (`.exe`):** Uninstall **LocalReader Plus** from Windows *Settings → Installed apps*.
+- **macOS (`install.sh`):**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/curium-rp/LocalReader-Plus/main/install.sh | sh -s -- --uninstall
+  ```
 - **Manual install:** Delete the `LocalReader-Plus` folder (including `dist/.venv`).
 - **Remove `uv` (optional):** Follow the uninstallation steps at [docs.astral.sh/uv](https://docs.astral.sh/uv/getting-started/installation/).
 
