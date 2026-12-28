@@ -439,12 +439,74 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-cat > "$APP_BUNDLE/Contents/MacOS/$LAUNCHER_BIN_NAME" <<EOF
-#!/bin/sh
-export PATH="\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
-cd "$INSTALL_DIR" || exit 1
-exec "$INSTALL_DIR/.venv/bin/python" -B "$INSTALL_DIR/main.py" >> "$INSTALL_DIR/error.log" 2>&1
-EOF
+# Escape single quotes for safe literal embedding in the generated /bin/sh launcher
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+{
+  printf '#!/bin/sh\n'
+  printf 'APP_NAME=%s\n' "$(sh_quote "$APP_NAME")"
+  printf 'APP_DIR=%s\n' "$(sh_quote "$INSTALL_DIR")"
+  printf 'ENTRY_SCRIPT=%s\n' "$(sh_quote "main.py")"
+  cat <<'LAUNCHER_EOF'
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+LOG_FILE="$APP_DIR/error.log"
+
+show_crash_alert() {
+  exit_code="$1"
+  if [ -s "$LOG_FILE" ]; then
+    log_tail="$(tail -n 15 "$LOG_FILE" 2>/dev/null || true)"
+  else
+    log_tail="No output was captured in error.log."
+  fi
+  if command -v osascript >/dev/null 2>&1; then
+    choice="$(osascript - "$APP_NAME" "$exit_code" "$log_tail" <<'APPLESCRIPT' 2>/dev/null || true
+on run argv
+  set appTitle to item 1 of argv
+  set codeStr to item 2 of argv
+  set logTail to item 3 of argv
+  activate
+  set res to display alert (appTitle & " exited unexpectedly (code " & codeStr & ")") message logTail as critical buttons {"Open Log", "OK"} default button "OK"
+  return button returned of res
+end run
+APPLESCRIPT
+)"
+    if [ "$choice" = "Open Log" ]; then
+      open -t "$LOG_FILE" >/dev/null 2>&1 || open "$LOG_FILE" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+if ! cd "$APP_DIR"; then
+  LOG_FILE="${TMPDIR:-/tmp}/localreader-launch-error.log"
+  printf '[LAUNCHER] Application directory not found: %s\n' "$APP_DIR" > "$LOG_FILE" 2>/dev/null || true
+  show_crash_alert 1
+  exit 1
+fi
+
+PYTHON_BIN="$APP_DIR/.venv/bin/python"
+if [ ! -x "$PYTHON_BIN" ]; then
+  printf '[LAUNCHER] Python environment not found: %s\nRe-run install.sh to repair the installation.\n' "$PYTHON_BIN" > "$LOG_FILE"
+  show_crash_alert 2
+  exit 2
+fi
+
+"$PYTHON_BIN" -B -u "$APP_DIR/$ENTRY_SCRIPT" > "$LOG_FILE" 2>&1
+EXIT_CODE=$?
+
+if [ "$EXIT_CODE" -ne 0 ]; then
+  # Skip blocking alert on normal terminal interrupt or OS logout SIGTERM
+  if [ "$EXIT_CODE" -ne 130 ] && [ "$EXIT_CODE" -ne 143 ]; then
+    show_crash_alert "$EXIT_CODE"
+  fi
+  exit "$EXIT_CODE"
+fi
+
+rm -f "$LOG_FILE"
+exit 0
+LAUNCHER_EOF
+} > "$APP_BUNDLE/Contents/MacOS/$LAUNCHER_BIN_NAME"
 chmod +x "$APP_BUNDLE/Contents/MacOS/$LAUNCHER_BIN_NAME"
 
 # Touch bundle root and register with LaunchServices so Finder/Spotlight pick up the app & icon immediately.
